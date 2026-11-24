@@ -64,6 +64,12 @@ def clamped(value, low, high):
     return min(high, max(low, value))
 
 
+class VelocitySetup(NamedTuple):
+    inertia: float
+    torque_constant: float
+    direction: int
+
+
 class Setup(NamedTuple):
     rpm: float
     period: float
@@ -77,6 +83,34 @@ class Setup(NamedTuple):
     torque_ramp: float | None
     software_guard: tuple[float, float] | None = None
     encoder_bandwidth: float = 0.0
+    velocity: VelocitySetup | None = None
+
+    @property
+    def mode(self):
+        return "velocity" if self.velocity is not None else effective_mode("auto", self.rpm)
+
+    @property
+    def qualification_allowed(self):
+        # Velocity's software guard is part of its normal measured setup.
+        return self.velocity is not None or self.software_guard is None
+
+
+def velocity_setup(cfg, rpm, meta):
+    v, h = cfg["velocity"], cfg["hardware"]
+    if not cfg["encoder_present"] or not v["min_command_rpm"] <= abs(rpm) <= v["max_command_rpm"]:
+        raise ValueError("velocity PSO requires a fixed target within the encoder velocity limits")
+    if meta.get("input_mode") != "VEL_RAMP" or "torque_cap_nm" not in meta:
+        raise ValueError("velocity CSV lacks PSO calibration metadata. Record it with Capture reference.")
+    if cfg["anticogging"]["anticogging_enabled"]:
+        raise ValueError("velocity PSO does not model the active anticogging map")
+    inertia, kt, cap = (float(meta[key]) for key in ("inertia", "torque_constant_nm_per_a", "torque_cap_nm"))
+    direction = meta["motor_direction"]
+    if not (0 <= inertia < math.inf and 0 < kt < math.inf and 0 < cap < math.inf) or direction not in (-1, 1):
+        raise ValueError("invalid velocity calibration or torque cap")
+    ceiling, soft, hard = speed_limits(v, abs(rpm), v["max_command_rpm"], sensorless=False)
+    ramp = v["fast_vel_ramp_rate"] if abs(rpm) > v["fast_ramp_above_rpm"] else v["vel_ramp_rate"]
+    return Setup(rpm, v["sample_seconds"], ramp, cap, ceiling / 60, ceiling * v["vel_limit_tolerance"] / 60,
+                 h["cpr"], 0.0, math.inf, None, (soft, hard), h["bandwidth"], VelocitySetup(inertia, kt, direction))
 
 
 def setup_for(cfg, rpm, period, cap):
@@ -149,6 +183,8 @@ class Trial:
         if self.position_initial is not None:
             return self.position_initial[1] / self.setup.cpr
         count = self.counts[0]
+        if self.setup.velocity is not None:
+            count -= round(self.speed[0] * self.time[0] * self.setup.cpr / 60)
         if self.position_timing is not None:
             interval, _ = self.position_timing
             count -= round(self.speed[0] * interval * self.setup.cpr / 60)
@@ -212,20 +248,25 @@ def read_faults(samples, stop):
     return Faults(tuple(sample_masks), stop_masks, post_stop, invalid)
 
 
-def read_waveform(samples, period, torque_constant):
+def read_waveform(samples, period, torque_constant, *, motor_direction=None):
     if len(samples) < 2:
         raise ValueError("too few waveform samples")
     keys = ("elapsed_s", "setpoint_rpm", "encoder_count_rpm", "encoder_shadow_count",
-            "firmware_torque_setpoint_nm", "iq_setpoint_a", "iq_measured_a")
-    time, reference, speed, counts, torque_set, iq_set, iq_measured = np.array(
+            "iq_setpoint_a", "iq_measured_a")
+    time, reference, speed, counts, iq_set, iq_measured = np.array(
         [[float(row[k]) for k in keys] for row in samples], dtype=float).T
+    if motor_direction is None:
+        torque_set = np.array([float(row["firmware_torque_setpoint_nm"]) for row in samples])
+        polarity = np.sign(np.dot(iq_set, torque_set))
+    else:
+        polarity = motor_direction
+        torque_set = iq_set * (torque_constant * polarity)
     dt = np.diff(time)
     if (not all(np.isfinite(x).all() for x in (time, reference, speed, counts, torque_set, iq_set, iq_measured))
             or time[0] <= 0 or not ((0 < dt) & (dt <= 1.5 * period + 1e-9)).all()):
         raise ValueError("invalid sample data")
     delta = (np.diff(counts) + 2**31) % 2**32 - 2**31
     counts = np.r_[counts[0], counts[0] + np.cumsum(delta)]
-    polarity = np.sign(np.dot(iq_set, torque_set))
     if not 0 < torque_constant < math.inf or not math.isfinite(polarity) or not polarity:
         raise ValueError("unknown applied torque polarity or units")
     estimated_rpm = None
@@ -236,6 +277,17 @@ def read_waveform(samples, period, torque_constant):
     scale = polarity * torque_constant
     calibration = float(scale), float(np.max(np.abs(torque_set - iq_set * scale)))
     return time, reference, speed, counts, iq_measured * scale, torque_set, estimated_rpm, calibration
+
+
+def check_velocity_waveform(samples, setup, meta):
+    cap_limit = meta.get("motor_torque_limit_nm")
+    cap_limit = math.inf if cap_limit is None else float(cap_limit)
+    if not cap_limit > 0:
+        raise ValueError("invalid recorded motor torque limit")
+    current = np.array([float(row["effective_current_lim_a"]) for row in samples])
+    caps = np.minimum(cap_limit, current * setup.velocity.torque_constant)
+    if not np.isfinite(current).all() or not np.allclose(caps, setup.cap, rtol=0.02, atol=1e-6):
+        raise ValueError("velocity torque cap changed during recording")
 
 
 def position_timing(samples, time, period):
@@ -279,40 +331,55 @@ def read_trial(path, mode, cfg):
     start = rows[0]
     stop = rows[-1] if rows[-1]["event"] == "stop" else {}
     rpm = float(start["target_rpm"])
-    if start["axis"] != "0" or start["control_mode"].lower() != mode or effective_mode("auto", rpm) != mode:
+    if (not math.isfinite(rpm) or start["axis"] != "0" or start["control_mode"].lower() != mode
+            or (mode != "velocity" and effective_mode("auto", rpm) != mode)):
         raise ValueError("different axis or mode")
     header = json.loads(start["config_json"])
     old, meta = header["config"], header["trial"]
     if not compatible_config(old, cfg) or "live_ceiling_rpm" in meta:
         raise ValueError("different hardware, protection settings, or live target")
-    period = meta["control_period_s"]
-    cap = meta.get("firmware_torque_limit_nm", meta.get("torque_limit_nm"))
-    if not (math.isclose(period, 1 / 40) or math.isclose(period, 1 / 30)) or not 0 < cap < math.inf:
-        raise ValueError("invalid control period or torque cap")
-    setup = setup_for(cfg, rpm, period, cap)
-    common = {"ramp_rpm_per_s": setup.ramp * 60, "firmware_limit_rpm": setup.ceiling * 60,
-              "firmware_overspeed_rpm": setup.trip * 60}
-    if mode == "position":
-        common.update(vel_integrator_gain=0, max_lead_turns=position.LEAD_TURNS,
-                      following_limit_turns=position.FOLLOWING_LIMIT_TURNS, no_progress_s=position.NO_PROGRESS_S)
-        names = ("position_gain", "vel_gain")
-        max_cap = min(position.TORQUE_LIMIT_NM, cfg["torque"]["torque_limit_nm"])
+    if mode == "velocity":
+        setup = velocity_setup(cfg, rpm, meta)
+        if any(old["velocity"].get(key) != cfg["velocity"][key]
+               for key in cfg["velocity"] if key not in ("vel_gain", "vel_integrator_gain", "position_vel_gain")):
+            raise ValueError("different velocity trial settings")
+        if old.get("controller") != cfg["controller"] or old.get("anticogging") != cfg["anticogging"]:
+            raise ValueError("different velocity firmware settings")
+        common = {"vel_ramp_rate": setup.ramp, "controller_limit_rpm": setup.ceiling * 60,
+                  "software_limit_rpm": setup.software_guard[0], "hard_estimator_limit_rpm": setup.software_guard[1]}
+        if any(not math.isclose(meta[k], value, abs_tol=1e-6) for k, value in common.items()):
+            raise ValueError("different effective velocity trial settings")
+        names = ("vel_gain", "vel_integrator_gain")
     else:
-        common.update(firmware_limiter_gain=setup.limiter, slew_rate_nm_per_s=setup.slew)
-        names = ("kp", "ki")
-        max_cap = cfg["torque"]["torque_limit_nm"]
-    input_mode = "TORQUE_RAMP" if mode == "torque" and setup.torque_ramp is not None else "PASSTHROUGH"
-    if (cap > max_cap + 1e-6 or meta["input_mode"] != input_mode
-            or (mode == "torque" and meta.get("torque_ramp_rate_nm_per_s") != setup.torque_ramp)
-            or any(not math.isclose(meta[k], value, abs_tol=1e-6) for k, value in common.items())):
-        raise ValueError("different effective trial settings")
-    if "software_limit_rpm" in meta or "hard_estimator_limit_rpm" in meta:
-        soft, hard = float(meta["software_limit_rpm"]), float(meta["hard_estimator_limit_rpm"])
-        if not 0 < soft <= hard < math.inf:
-            raise ValueError("invalid historical software guard")
-        setup = setup._replace(software_guard=(soft, hard))
+        period = meta["control_period_s"]
+        cap = meta.get("firmware_torque_limit_nm", meta.get("torque_limit_nm"))
+        if not (math.isclose(period, 1 / 40) or math.isclose(period, 1 / 30)) or not 0 < cap < math.inf:
+            raise ValueError("invalid control period or torque cap")
+        setup = setup_for(cfg, rpm, period, cap)
+        common = {"ramp_rpm_per_s": setup.ramp * 60, "firmware_limit_rpm": setup.ceiling * 60,
+                  "firmware_overspeed_rpm": setup.trip * 60}
+        if mode == "position":
+            common.update(vel_integrator_gain=0, max_lead_turns=position.LEAD_TURNS,
+                          following_limit_turns=position.FOLLOWING_LIMIT_TURNS, no_progress_s=position.NO_PROGRESS_S)
+            names = ("position_gain", "vel_gain")
+            max_cap = min(position.TORQUE_LIMIT_NM, cfg["torque"]["torque_limit_nm"])
+        else:
+            common.update(firmware_limiter_gain=setup.limiter, slew_rate_nm_per_s=setup.slew)
+            names = ("kp", "ki")
+            max_cap = cfg["torque"]["torque_limit_nm"]
+        input_mode = "TORQUE_RAMP" if mode == "torque" and setup.torque_ramp is not None else "PASSTHROUGH"
+        if (cap > max_cap + 1e-6 or meta["input_mode"] != input_mode
+                or (mode == "torque" and meta.get("torque_ramp_rate_nm_per_s") != setup.torque_ramp)
+                or any(not math.isclose(meta[k], value, abs_tol=1e-6) for k, value in common.items())):
+            raise ValueError("different effective trial settings")
+        if "software_limit_rpm" in meta or "hard_estimator_limit_rpm" in meta:
+            soft, hard = float(meta["software_limit_rpm"]), float(meta["hard_estimator_limit_rpm"])
+            if not 0 < soft <= hard < math.inf:
+                raise ValueError("invalid historical software guard")
+            setup = setup._replace(software_guard=(soft, hard))
     gains = tuple(float(meta[name]) for name in names)
-    if not all(math.isfinite(gain) and gain > 0 for gain in gains):
+    if not (all(math.isfinite(gain) for gain in gains) and gains[0] > 0
+            and (gains[1] > 0 or (mode == "velocity" and gains[1] == 0))):
         raise ValueError("invalid recorded gains")
     started_at = datetime.fromisoformat(start["utc_time"])
     if started_at.tzinfo is None:
@@ -335,8 +402,14 @@ def read_trial(path, mode, cfg):
                 row["axis"] != start["axis"] or row["control_mode"] != start["control_mode"]
                 or float(row["target_rpm"]) != rpm for row in (*samples, stop)):
             raise ValueError("inconsistent capture rows")
+        if mode == "velocity":
+            check_velocity_waveform(samples, setup, meta)
         time, reference, speed, counts, applied, torque_set, estimated_rpm, calibration = read_waveform(
-            samples, period, meta["torque_constant_nm_per_a"])
+            samples, setup.period, meta["torque_constant_nm_per_a"],
+            motor_direction=setup.velocity.direction if setup.velocity is not None else None)
+        if mode == "velocity":
+            # The firmware represents the target in float32 turns/s.
+            reference[np.isclose(reference, rpm, atol=1e-6, rtol=3e-7)] = rpm
         if stop_elapsed < time[-1]:
             raise ValueError("stop elapsed time precedes the last sample")
     except (KeyError, TypeError, ValueError) as exc:
@@ -450,7 +523,8 @@ def recorder_interval_torque(edges, recorder):
 def fit(trials):
     """Fit rotor and signal responses using only the supplied training captures."""
     blocks, targets, actuator, feedback, write_delays, measured_writes = [], [], [], [], [], []
-    position_mode = bool(trials) and effective_mode("auto", trials[0].setup.rpm) == "position"
+    mode = trials[0].setup.mode if trials else None
+    position_mode = mode == "position"
     for trial in trials:
         time, angle, torque_nm = trial.time, trial.counts / trial.setup.cpr, trial.applied
         if trial.position_writes is not None:
@@ -463,13 +537,13 @@ def fit(trials):
             actuator.append((samples.time[active], samples.commanded[active], samples.applied[active]))
         elif trial.torque_set is not None:
             actuator.append((trial.current_sample_times(), trial.torque_set, torque_nm))
-        if not position_mode and trial.estimated_rpm is not None:
+        if mode == "torque" and trial.estimated_rpm is not None:
             # Count deltas are interval averages. Put them at the interval midpoints.
             midpoints = (time[1:] + time[:-1]) / 2
             count_velocity = np.diff(angle) / np.diff(time)
             feedback.append((time, np.interp(time, midpoints, count_velocity), trial.estimated_rpm / 60))
         # Two-tick differencing suppresses the very oscillations seen in the position captures.
-        stride = 1 if position_mode else 2
+        stride = 2 if mode == "torque" else 1
         edges = time[::stride]
         before = np.diff(angle[::stride]) / np.diff(edges)
         if len(before) < 4:
@@ -507,7 +581,12 @@ def fit(trials):
         raise ValueError("insufficient samples to identify the rotor model")
     x, y = np.vstack(blocks), np.concatenate(targets)
     # The seventh harmonic can alias into the host samples. Fit the once-per-turn disturbance only.
-    active = list(range(5 if position_mode else x.shape[1]))
+    if mode == "velocity":
+        # Fit only disturbances that can be observed at the CSV cadence.
+        resolves_rotation = all(abs(trial.setup.rpm) / 60 * np.max(np.diff(trial.time)) < 0.5 for trial in trials)
+        active = list(range(5 if resolves_rotation else 3))
+    else:
+        active = list(range(5 if position_mode else x.shape[1]))
     coefficients = np.zeros(x.shape[1])
     while True:
         values, _, rank, _ = np.linalg.lstsq(x[:, active], y, rcond=None)
@@ -520,7 +599,7 @@ def fit(trials):
             pos_delay, feedforward_delay = (np.median(measured_writes, axis=0) if measured_writes
                                             else (float(np.median(write_delays)) if write_delays else 0.0, None))
             return Model(tuple(coefficients), fit_lag(actuator, period, continuous=position_mode),
-                         Lag() if position_mode else fit_lag(feedback, period),
+                         fit_lag(feedback, period) if mode == "torque" else Lag(),
                          pos_delay, feedforward_delay)
         active = [col for col in active if col not in negative_friction]
 
@@ -548,8 +627,7 @@ class SignalResponse:
         return self.value
 
 
-def encoder_tick(count, position_counts, circular_counts, velocity_counts, cpr, bandwidth):
-    dt = FIRMWARE_PERIOD
+def encoder_tick(count, position_counts, circular_counts, velocity_counts, cpr, bandwidth, dt=FIRMWARE_PERIOD):
     position_counts += dt * velocity_counts
     circular_counts += dt * velocity_counts
     phase = (count - math.floor(circular_counts) + cpr / 2) % cpr - cpr / 2
@@ -557,7 +635,7 @@ def encoder_tick(count, position_counts, circular_counts, velocity_counts, cpr, 
     circular_counts = (circular_counts + dt * 2 * bandwidth * phase) % cpr
     integral = dt * bandwidth**2
     velocity_counts += integral * phase
-    if abs(velocity_counts) < 0.5 * integral:
+    if abs(velocity_counts) < 0.5 * FIRMWARE_PERIOD * bandwidth**2:
         velocity_counts = 0.0
     return position_counts, circular_counts, velocity_counts
 
@@ -623,9 +701,9 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
              position_timing=None, telemetry=None, measured_torque=None, initial_velocity_rps=0.0,
              position_initial=None, position_writes=None):
     """Run the closed loop, or replay only the plant using recorded torque samples."""
-    rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, guard, bandwidth = setup
+    rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, guard, bandwidth, velocity_setup = setup
     target, direction = abs(rpm) / 60, math.copysign(1, rpm)
-    position_mode = effective_mode("auto", rpm) == "position"
+    position_mode = setup.mode == "position"
     p_gain, second_gain = gains
     actuator, feedback = SignalResponse(model.actuator), SignalResponse(model.feedback)
     if position_initial is None:
@@ -654,6 +732,10 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
     if timestamps is None:
         timestamps = (tick * period for tick in range(1, math.ceil(horizon / period) + 1))
     max_step = min(0.005, 0.4 / bandwidth) if bandwidth else 0.005
+    if velocity_setup is not None:
+        # Approximate the 8 kHz PI on small integration steps. Keep the
+        # firmware's integrator decay rate when the output saturates.
+        max_step = min(max_step, 4 * FIRMWARE_PERIOD)
     for index, (next_time, rpm_reference) in enumerate(zip(
             timestamps, repeat(None) if references is None else references)):
         dt = next_time - time
@@ -666,6 +748,8 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
         else:
             substeps = max(1, math.ceil(dt / max_step - 1e-9))
             step = dt / substeps
+        if velocity_setup is not None:
+            limited_decay = 0.99 ** (step / FIRMWARE_PERIOD)
         if measured_torque is not None:
             start = origin + firmware_tick * step if firmware_pll else time
             applied_steps = reconstruct_torque(*measured_torque, start + (np.arange(substeps) + 0.5) * step)
@@ -680,6 +764,14 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
                     _, active_feedforward = feedforward_pending.popleft()
                 desired = clamped(active_feedforward + p_gain * (active_reference - sensed_angle), -ceiling, ceiling)
                 torque_set = clamped(second_gain * (desired - estimate), -cap, cap)
+            elif velocity_setup is not None:
+                advance = clamped(direction * target - setpoint, -ramp * step, ramp * step)
+                setpoint += advance
+                error = clamped(setpoint, -ceiling, ceiling) - estimate
+                raw_torque = velocity_setup.inertia * advance / step + p_gain * error + integral
+                torque_set = clamped(raw_torque, -cap, cap)
+                integral = (integral * limited_decay if raw_torque != torque_set
+                            else integral + second_gain * error * step)
             else:
                 change = requested - ramped_torque
                 if torque_ramp is not None:
@@ -694,9 +786,10 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
             if not math.isfinite(angle) or abs(velocity) > trip:
                 return "overspeed", None
             quantized = round(angle * cpr)
-            if firmware_pll:
-                firmware_tick += 1
-                linear, circular, pll_velocity = encoder_tick(quantized, linear, circular, pll_velocity, cpr, bandwidth)
+            if firmware_pll or (velocity_setup is not None and bandwidth):
+                firmware_tick += int(firmware_pll)
+                linear, circular, pll_velocity = encoder_tick(
+                    quantized, linear, circular, pll_velocity, cpr, bandwidth, step)
                 sensed_angle, encoder_velocity = linear / cpr, pll_velocity / cpr
             elif bandwidth:
                 predicted_angle = sensed_angle + step * encoder_velocity
@@ -705,18 +798,25 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
                 encoder_velocity += step * bandwidth**2 * phase_error
             else:
                 sensed_angle, encoder_velocity = quantized / cpr, velocity
-            estimate = encoder_velocity if position_mode else feedback.step(step_start + step, step, encoder_velocity)
+            estimate = (encoder_velocity if position_mode or velocity_setup is not None
+                        else feedback.step(step_start + step, step, encoder_velocity))
             if not math.isfinite(estimate) or abs(estimate) > trip:
                 return "overspeed", None
         time = next_time
         next_count = round(angle * cpr)
         count_rpm = (next_count - count) * 60 / (cpr * host_dt)
         count = next_count
-        if rpm_reference is None:
-            setpoint = direction * min(target, abs(setpoint) + ramp * host_dt)
+        if velocity_setup is not None:
+            # Report the captured reference for scoring. The firmware model
+            # generates its own inter-sample ramp from the fixed command.
+            reference_rpm = setpoint * 60 if rpm_reference is None else rpm_reference
         else:
-            setpoint = rpm_reference / 60
-        rows.append((time, setpoint * 60, count_rpm))
+            if rpm_reference is None:
+                setpoint = direction * min(target, abs(setpoint) + ramp * host_dt)
+            else:
+                setpoint = rpm_reference / 60
+            reference_rpm = setpoint * 60
+        rows.append((time, reference_rpm, count_rpm))
         if telemetry is not None:
             telemetry.append((torque_set, applied, active_reference, active_feedforward * 60))
         if measured_torque is not None:
@@ -751,6 +851,11 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
                                   else position_at + (FIRMWARE_PERIOD if firmware_pll else 0))
             position_pending.append((position_at, reference))
             feedforward_pending.append((feedforward_at, feedforward))
+        elif velocity_setup is not None:
+            try:
+                stalled = stall(time, stalled, setpoint * 60, count_rpm, target * 60)
+            except torque.DiagnosticStop:
+                return "stall", None
         else:
             error = setpoint - estimate
             clipped = requested - torque_set

@@ -14,13 +14,13 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from motor import control_m0, m0_display, motor_core, tuning
+from motor import control_m0, m0_display, motor_core, tuning, vel_m0
 from odrive.enums import MOTOR_ERROR_CURRENT_LIMIT_VIOLATION as CURRENT_LIMIT
 from pso import pso_m0
 from pso.pso_m0 import Selection, apply_result, bench, compare, swarm
 from pso.pso_model import (FIRMWARE_PERIOD, Faults, Lag, Metrics, Model, Setup, Trial, encoder_tick,
                            fit_lag, interval_speed_changes, measure, one_step_rpm, position_timing, read_trial, read_waveform,
-                           reconstruct_torque, recorder_interval_torque, setup_for, simulate)
+                           reconstruct_torque, recorder_interval_torque, setup_for, simulate, velocity_setup)
 from pso.recorder import CHANNELS, RecorderTrace, read_recorder
 from ui import worker
 
@@ -35,6 +35,130 @@ def example(setup, gains, metrics=Metrics(10, 10, 3, 1), *, number=0, faults=Non
 
 
 class PsoTest(unittest.TestCase):
+    def test_velocity_reference_capture_uses_the_firmware_runner(self):
+        cfg = motor_core.load_config()
+        snapshot = tuning.snapshot(0, "velocity")
+        gains = tuple(value for _, _, value in snapshot["fields"][:2])
+        draft = pso_m0.make_draft("velocity", snapshot["revision"], gains)
+        meta = {"input_mode": "VEL_RAMP", "torque_cap_nm": 1.0, "motor_direction": -1,
+                "inertia": 0.0, "torque_constant_nm_per_a": 0.06}
+        setup = velocity_setup(cfg, 1000, meta)
+        trial = example(setup, gains)
+        clock = [0.0]
+
+        def run(_rpm, runner_cfg, *, confirm, notify, check_cancel, check_setup, pso_capture, **_):
+            self.assertTrue(pso_capture)
+            self.assertEqual(runner_cfg["velocity"]["vel_integrator_gain"], gains[1])
+            check_setup(meta)
+            confirm("VELOCITY M0")
+            notify("csv", "m0_velocity_test.csv")
+            notify("running", None)
+            clock[0] = 100.0
+            with self.assertRaisesRegex(KeyboardInterrupt, "Timed PSO capture"):
+                check_cancel()
+            notify("trial_result", {"reason": "user_stop", "idle": True})
+
+        approve = Mock()
+        with (patch.object(pso_m0, "settled_drive"), patch.object(pso_m0.time, "monotonic", lambda: clock[0]),
+              patch.object(vel_m0, "run", side_effect=run), patch.object(pso_m0, "read_trial", return_value=trial)
+              as reader, patch.object(control_m0, "run") as other_modes):
+            self.assertIs(pso_m0.run_trial("velocity", 1000, draft, approve=approve,
+                                          check_cancel=Mock(), expected_setup=setup), trial)
+        approve.assert_called_once()
+        other_modes.assert_not_called()
+        self.assertEqual(reader.call_args.args[1], "velocity")
+
+    def test_velocity_model_uses_both_firmware_gains_and_preserves_direction(self):
+        cfg = motor_core.load_config()
+        meta = {"input_mode": "VEL_RAMP", "torque_cap_nm": 1.0, "motor_direction": -1,
+                "inertia": 0.0, "torque_constant_nm_per_a": 0.06}
+        setup = velocity_setup(cfg, 1000, meta)
+        model = Model((40, 0.4, 0.25, 0, 0, 0, 0))
+        traces = []
+        for selected, gains in ((setup, (0.05, 0.25)), (setup, (0.08, 0.25)), (setup, (0.05, 0.4)),
+                                (setup._replace(rpm=-1000), (0.05, 0.25))):
+            trace = []
+            reason, metrics = simulate(selected, model, gains, 0.0, trace=trace)
+            self.assertEqual(reason, "user_stop")
+            self.assertIsNotNone(metrics)
+            traces.append(np.array(trace))
+        for candidate in traces[1:3]:
+            self.assertGreater(np.max(np.abs(traces[0][:, 2] - candidate[:, 2])), 1.0)
+        np.testing.assert_allclose(traces[0][:, 2], -traces[3][:, 2], atol=1.0)
+
+    def test_velocity_csv_converts_iq_proves_full_window_and_rejects_derating(self):
+        cfg = motor_core.load_config()
+        rpm = 1000
+        meta = {"input_mode": "VEL_RAMP", "torque_cap_nm": 0.6, "motor_torque_limit_nm": None,
+                "motor_direction": -1, "inertia": 0.0, "torque_constant_nm_per_a": 0.06,
+                "vel_gain": 0.05, "vel_integrator_gain": 0.25}
+        setup = velocity_setup(cfg, rpm, meta)
+        meta.update(vel_ramp_rate=setup.ramp, controller_limit_rpm=setup.ceiling * 60,
+                    software_limit_rpm=setup.software_guard[0], hard_estimator_limit_rpm=setup.software_guard[1])
+        errors = dict.fromkeys(m0_display.ERROR_KEYS, 0)
+        start = {**errors, "event": "start", "axis": 0, "control_mode": "VELOCITY", "target_rpm": rpm,
+                 "utc_time": "2026-11-22T01:00:00+00:00",
+                 "config_json": json.dumps({"config": cfg, "trial": meta})}
+        stop = {**start, "event": "stop", "utc_time": "2026-11-22T01:00:08+00:00", "elapsed_s": 8.0,
+                "stop_reason": "user_stop", "idle_confirmed": True,
+                "post_stop_faults_json": json.dumps({"m0": errors, "m1": errors})}
+        times = np.arange(1, 114) * setup.period
+        rows = [{**start, "event": "sample", "elapsed_s": t, "setpoint_rpm": float(np.float32(rpm / 60)) * 60,
+                 "encoder_count_rpm": rpm, "encoder_shadow_count": round(t * setup.cpr * rpm / 60),
+                 "estimated_rpm": rpm, "iq_setpoint_a": -1.0, "iq_measured_a": -0.5,
+                 "effective_current_lim_a": 10.0} for t in times]
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "m0_velocity_test.csv"
+
+            def write():
+                with path.open("w", newline="", encoding="utf-8") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys((*rows[0], *stop))))
+                    writer.writeheader()
+                    writer.writerows((start, *rows, stop))
+
+            write()
+            trial = read_trial(path, "velocity", cfg)
+            self.assertEqual(trial.setup, setup)
+            self.assertEqual(trial.gains, (0.05, 0.25))
+            self.assertEqual(trial.metrics(), Metrics(0, 0, 0, 0))
+            np.testing.assert_allclose(trial.torque_set, 0.06)
+            np.testing.assert_allclose(trial.applied, 0.03)
+            rows[25]["effective_current_lim_a"] = 5.0
+            write()
+            self.assertIn("torque cap changed", read_trial(path, "velocity", cfg).waveform_issue)
+            meta.pop("torque_cap_nm")
+            start["config_json"] = json.dumps({"config": cfg, "trial": meta})
+            write()
+            with self.assertRaisesRegex(ValueError, "Capture reference"):
+                read_trial(path, "velocity", cfg)
+
+    def test_velocity_panel_ranks_native_pi_only_after_ripple_improves(self):
+        cfg = motor_core.load_config()
+        meta = {"input_mode": "VEL_RAMP", "torque_cap_nm": 1.0, "motor_direction": 1,
+                "inertia": 0.0, "torque_constant_nm_per_a": 0.06}
+        setup = velocity_setup(cfg, 1000, meta)
+        baseline = (0.05, 0.25)
+        trial = example(setup, baseline, Metrics(25, 30, 100, 50))
+        model = Model((40, 0.4, 0.25, 0, 0, 0, 0))
+        operator = Mock()
+
+        def simulate_trial(_setup, _model, gains, _phase):
+            self.assertEqual(_setup.mode, "velocity")
+            if gains == baseline:
+                return "user_stop", trial.metrics()
+            return "user_stop", Metrics(25, 30, 1, 1) if gains[0] < 0.06 else Metrics(20, 24, 30, 20)
+
+        with (patch.object(pso_m0, "load_trials", return_value=[trial]) as load,
+              patch.object(pso_m0, "validate_model", return_value=(model, {setup: [trial]}, [])),
+              patch.object(pso_m0, "simulate", side_effect=simulate_trial)):
+            worker.perform_pso("pso_analyze", None, operator, {"mode": "velocity"})
+        self.assertEqual(load.call_args.args[0], "velocity")
+        events = [call.args for call in operator.emit.call_args_list]
+        self.assertTrue(any(name == "pso_info" and data["mode"] == "velocity" for name, data in events))
+        ranked = next(data["ranked"] for name, data in events if name == "pso_analysis" and "ranked" in data)
+        self.assertTrue(all(row["gains"][0] >= 0.06 for row in ranked))
+        self.assertNotIn("pso_candidate", [name for name, _ in events])
+
     def test_early_fault_retains_raw_masks_and_duplicate_capture_is_counted_once(self):
         cfg = motor_core.load_config()
         setup = setup_for(cfg, -500, 0.025, 1.0)
@@ -277,6 +401,75 @@ class PsoTest(unittest.TestCase):
 
     def test_saved_position_pair_is_inside_reference_bounds(self):
         self.assertEqual(pso_m0.reference_pair("position", -30, (8.0, 0.30)), (8.0, 0.30))
+
+    def test_saved_torque_pair_can_be_recorded_outside_candidate_search_bounds(self):
+        baseline = (0.02, 0.2)
+        with self.assertRaisesRegex(ValueError, "Gain pair must be inside"):
+            pso_m0.bounded_pair("torque", baseline)
+        self.assertEqual(pso_m0.reference_pair("torque", 1000, list(baseline), baseline=baseline), baseline)
+        with self.assertRaisesRegex(ValueError, "Gain pair must be inside"):
+            pso_m0.reference_pair("torque", 1000, (0.02, 0.21), baseline=baseline)
+        with self.assertRaisesRegex(ValueError, "Reference RPM"):
+            pso_m0.reference_pair("torque", 2000, baseline, baseline=baseline)
+
+    def test_cli_reference_preserves_the_saved_torque_pair(self):
+        snapshot = tuning.snapshot(0, "torque")
+        fields = dict((key, value) for key, _, value in snapshot["fields"])
+        with (patch("sys.argv", ["pso_m0", "torque", "--reference", "1000"]),
+              patch("sys.stdin.isatty", return_value=True),
+              patch.object(pso_m0, "run_trial") as capture):
+            self.assertEqual(pso_m0.main(), 0)
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[:2], ("torque", 1000))
+        self.assertEqual(capture.call_args.args[2]["edits"], {
+            "torque.kp": fields["torque.kp"], "torque.ki": fields["torque.ki"],
+        })
+
+    def test_gui_reference_preserves_the_saved_torque_pair(self):
+        snapshot = tuning.snapshot(0, "torque")
+        baseline = tuple(value for key, _, value in snapshot["fields"]
+                         if key in pso_m0.GAIN_FIELDS["torque"])
+        recorded = SimpleNamespace(path=Path("baseline.csv"), metrics=lambda: Metrics(25, 30, 10, 2))
+        with patch.object(pso_m0, "run_trial", return_value=recorded) as capture:
+            worker.perform_pso("pso_reference", 1000, Mock(), {
+                "mode": "torque", "revision": snapshot["revision"], "gains": list(baseline),
+            })
+        capture.assert_called_once()
+        self.assertEqual(tuple(capture.call_args.args[2]["edits"].values()), baseline)
+
+    def test_torque_pso_rejects_lower_tracking_error_without_ripple_improvement(self):
+        baseline = (0.02, 0.2)
+        recorded = Metrics(25, 30, 10, 2)
+        setup = setup_for(motor_core.load_config(), 1000, 0.025, 1.0)
+        trial = example(setup, baseline, recorded)
+
+        def simulated(_setup, _model, gains, _phase):
+            return "user_stop", recorded if gains == baseline else Metrics(25, 30, 1, 1)
+
+        with (patch.object(pso_m0, "validate_model", return_value=(None, {setup: [trial]}, [])),
+              patch.object(pso_m0, "simulate", side_effect=simulated)):
+            with self.assertRaisesRegex(ValueError, "no qualifying improvement"):
+                pso_m0.optimize("torque", [trial], baseline, report=Mock())
+
+    def test_torque_pso_ranks_only_pairs_that_meet_bench_ripple_criteria(self):
+        baseline = (0.02, 0.2)
+        recorded = Metrics(25, 30, 100, 50)
+        setup = setup_for(motor_core.load_config(), 1000, 0.025, 1.0)
+        trial = example(setup, baseline, recorded)
+        report = Mock()
+
+        def simulated(_setup, _model, gains, _phase):
+            if gains == baseline:
+                return "user_stop", recorded
+            # The lower aggregate score leaves ripple unchanged. It must not win.
+            return "user_stop", Metrics(25, 30, 1, 1) if gains[0] < 0.03 else Metrics(20, 24, 30, 20)
+
+        with (patch.object(pso_m0, "validate_model", return_value=(None, {setup: [trial]}, [])),
+              patch.object(pso_m0, "simulate", side_effect=simulated)):
+            selected = pso_m0.optimize("torque", [trial], baseline, report=report)
+        self.assertGreaterEqual(selected.gains[0], 0.03)
+        ranked = report.call_args.args[0]["ranked"]
+        self.assertTrue(all(row["gains"][0] >= 0.03 for row in ranked))
 
     def test_one_qualified_direction_produces_offline_only_result(self):
         baseline = (0.03, 0.03)

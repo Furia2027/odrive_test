@@ -14,6 +14,7 @@ High RPM is not a verified continuous safe operating point.
 Keep the motor securely mounted and guarded.
 """
 import argparse
+import json
 import math
 import time
 
@@ -21,7 +22,7 @@ from odrive.enums import (
     CONTROL_MODE_VELOCITY_CONTROL, INPUT_MODE_VEL_RAMP, INPUT_MODE_PASSTHROUGH,
     AXIS_STATE_CLOSED_LOOP_CONTROL,
     AXIS_STATE_MOTOR_CALIBRATION, AXIS_STATE_SENSORLESS_CONTROL,
-    LOCKIN_STATE_INACTIVE, CONTROLLER_ERROR_OVERSPEED, ENCODER_MODE_SPI_ABS_AMS,
+    LOCKIN_STATE_INACTIVE, CONTROLLER_ERROR_OVERSPEED, ENCODER_MODE_SPI_ABS_AMS, MOTOR_TYPE_HIGH_CURRENT,
 )
 from odrive.utils import dump_errors
 from .calibrate_m0 import calibrate_step
@@ -32,7 +33,7 @@ from .motor_core import (
     valid_encoder_calibration, axis_name, select_axis, exclusive_motion,
     firmware_options, check_anticogging, apply_options, fault_codes, PROTECTIONS,
 )
-from .m0_display import TelemetryTable, VELOCITY_COLUMNS
+from .m0_display import ERROR_KEYS, TelemetryTable, VELOCITY_COLUMNS
 from .live import TARGET_COLUMNS
 
 
@@ -79,9 +80,30 @@ def speed_limits(v, peak_rpm, max_rpm, *, sensorless):
     return controller, software, hard
 
 
+def pso_capture_settings(axis, options):
+    motor = axis.motor
+    if motor.config.motor_type != MOTOR_TYPE_HIGH_CURRENT:
+        raise ValueError("Velocity PSO requires a high-current PMSM.")
+    effective = {key: live if configured is None else configured
+                 for _, _, key, configured, live in options}
+    if effective.get("anticogging_enabled", False):
+        raise ValueError("Velocity PSO requires anticogging disabled because its torque map is unavailable.")
+    kt, direction = motor.config.torque_constant, motor.config.direction
+    torque_limit = effective.get("torque_lim", motor.config.torque_lim)
+    cap = min(torque_limit, motor.effective_current_lim * kt)
+    inertia = effective.get("inertia", axis.controller.config.inertia)
+    if direction not in (-1, 1) or not (0 < kt < math.inf and 0 < cap < math.inf
+                                       and 0 <= inertia < math.inf and torque_limit > 0):
+        raise ValueError("Velocity PSO needs valid torque calibration, torque limits, and ramp inertia.")
+    return {"input_mode": "VEL_RAMP", "torque_constant_nm_per_a": kt, "motor_direction": direction,
+            "inertia": inertia, "torque_cap_nm": cap,
+            "motor_torque_limit_nm": torque_limit if math.isfinite(torque_limit) else None}
+
+
 @exclusive_motion()
 def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
-        confirm=None, check_cancel=None, live=None, notify=None):
+        confirm=None, check_cancel=None, live=None, notify=None, pso_capture=False,
+        check_setup=None, show_readings=None):
     confirm = confirm or confirm_motion
     v, s, h = cfg["velocity"], cfg["safety"], cfg["hardware"]
     if not math.isfinite(rpm) or not v["min_command_rpm"] <= abs(rpm) <= v["max_command_rpm"]:
@@ -92,6 +114,8 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         raise ValueError("Sensorless bench test requires a signed target between 550 and 800 RPM")
     if live is not None and sensorless:
         raise ValueError("Live RPM requires an encoder-velocity bench test")
+    if pso_capture and (cfg["axis_index"] != 0 or not cfg["encoder_present"] or sensorless or live is not None):
+        raise ValueError("Velocity PSO requires an M0 fixed-target encoder trial.")
     dev = dev or find_odrive(cfg)
     initial_rpm = live.start_rpm if live is not None else rpm
     teleop = live is not None and initial_rpm == 0
@@ -108,8 +132,14 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         ensure_idle(dev, cfg)
         check_power(dev, cfg)
     else:
-        preflight(dev, cfg)
+        a = preflight(dev, cfg)
         target = f"target {initial_rpm:+.1f} RPM"
+        if pso_capture:
+            setup = pso_capture_settings(a, firmware_options(a, cfg))
+            if check_setup is not None:
+                check_setup(setup)
+            limit, _, _ = speed_limits(v, abs(rpm), v["max_command_rpm"], sensorless=False)
+            target += f" | firmware trip {limit * v['vel_limit_tolerance']:g} RPM"
         if live is not None:
             ramp = v["fast_vel_ramp_rate"] if abs(rpm) > v["fast_ramp_above_rpm"] else v["vel_ramp_rate"]
             limit, _, _ = speed_limits(v, live.ceiling, v["max_command_rpm"], sensorless=False)
@@ -176,8 +206,15 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         columns += TARGET_COLUMNS
         metadata.update(live_ceiling_rpm=live.ceiling,
                         firmware_overspeed_rpm=active_rpm_limit * v["vel_limit_tolerance"])
+    hidden = ("effective_current_lim_a",)
+    if pso_capture:
+        metadata.update(pso_capture_settings(a, options))
+        if check_setup is not None:
+            check_setup(metadata)
+        columns += (("encoder_shadow_count", "", ""), ("post_stop_faults_json", "", ""))
+        hidden += ("encoder_shadow_count", "post_stop_faults_json")
     table = TelemetryTable(mode, columns, cfg=cfg, target_rpm=rpm, metadata=metadata,
-                           compact=teleop, hidden_columns=("effective_current_lim_a",), notify=notify)
+                           compact=teleop, hidden_columns=hidden, notify=notify, show_readings=show_readings)
     started = time.monotonic()
     reason, detail = "fault", ""
     sensorless_settings = []
@@ -330,7 +367,10 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
                 values += live.values()
                 peak_rpm = live.guard_rpm(setpoint)
                 _, software_speed_limit, hard_speed_limit = speed_limits(v, peak_rpm, max_rpm, sensorless=False)
-            table.sample(now-t0, *values, errors=errors)
+            if pso_capture:
+                values += (count if count_rpm is not None else None, None)
+            if not pso_capture or count_rpm is not None:
+                table.sample(now-t0, *values, errors=errors)
             fast_since = overspeed(now, fast_since, estimated, None if sensorless else count_rpm,
                                    software_speed_limit, hard_speed_limit)
             if not s["operating_min_v"] <= bus <= s["operating_max_v"]:
@@ -407,6 +447,13 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
             if teleop:
                 last_command = dict(zip((column[0] for column in teleop_columns),
                                         (command_rpm, live.ceiling, ramp * 60.0), strict=True))
+            if pso_capture:
+                try:
+                    post_stop = {name: dict(zip(ERROR_KEYS, fault_codes(axis, sensorless=True), strict=True))
+                                 for name, axis in (("m0", a), ("m1", dev.axis1))}
+                    last_command = {"post_stop_faults_json": json.dumps(post_stop)}
+                except Exception as exc:
+                    detail = f"{detail} Post-stop fault read failed: {exc}".strip()
             table.finish(reason, detail, ended-t0, is_idle, errors, extra=last_command)
         finally:
             table.close()

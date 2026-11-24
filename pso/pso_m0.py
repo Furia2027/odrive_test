@@ -1,4 +1,4 @@
-"""Tune the two M0 Control modes from CSVs, with optional supervised bench validation."""
+"""Tune M0 velocity, position, or torque gains from recorded trials."""
 import argparse
 from collections import Counter, defaultdict
 from copy import deepcopy
@@ -15,18 +15,20 @@ from typing import NamedTuple
 
 import numpy as np
 
-from motor import calibrate_m0, control_m0, motor_core, tuning
+from motor import calibrate_m0, control_m0, motor_core, tuning, vel_m0
 from motor.live import effective_mode
 from motor.paths import LOGS
 from motor.vel_m0 import check_faults
 
-from .pso_model import Metrics, Setup, fit, interval_speed_changes, measurement_window, one_step_rpm, read_trial, setup_for, simulate
+from .pso_model import (Metrics, Setup, fit, interval_speed_changes, measurement_window, one_step_rpm,
+                        read_trial, setup_for, simulate, velocity_setup)
 from .recorder import read_recorder, recorder_paths
 
 
-SPEEDS = {"position": (1, 10, 30, 100), "torque": (200, 500, 1000)}
+SPEEDS = {"position": (1, 10, 30, 100), "torque": (200, 500, 1000), "velocity": (500, 1000, 2000)}
 HIGH_SPEEDS = (2000, 2200)
-BOUNDS = {"position": ((6.0, 10.0), (0.12, 0.30)), "torque": ((0.005, 0.05), (0.0025, 0.03))}
+BOUNDS = {"position": ((6.0, 10.0), (0.12, 0.30)), "torque": ((0.005, 0.05), (0.0025, 0.03)),
+          "velocity": ((0.0125, 0.10), (0.0625, 0.50))}
 GAIN_FIELDS = {mode: tuple(key for key, _ in tuning.FIELDS[mode][:2]) for mode in SPEEDS}
 MODEL_STOPS = {"stall", "overspeed", "following_error"}
 
@@ -107,6 +109,11 @@ def load_trials(mode, cfg, *, logs_dir=None, report=None, check_cancel=None):
 
 
 def describe_setup(setup):
+    if setup.velocity is not None:
+        return (f"{setup.rpm:+g} RPM, velocity, nominal USB interval {setup.period * 1000:g} ms, "
+                f"cap {setup.cap:g} Nm, ramp {setup.ramp * 60:g} RPM/s, "
+                f"ceiling/trip {setup.ceiling * 60:g}/{setup.trip * 60:g} RPM, "
+                f"CPR {setup.cpr}, bandwidth {setup.encoder_bandwidth:g}, ramp inertia {setup.velocity.inertia:g}")
     return (f"{setup.rpm:+g} RPM, {setup.period * 1000:g} ms, cap {setup.cap:g} Nm, "
             f"ramp {setup.ramp * 60:g} RPM/s, ceiling/trip {setup.ceiling * 60:g}/{setup.trip * 60:g} RPM, "
             f"CPR {setup.cpr}, bandwidth {setup.encoder_bandwidth:g}, limiter {setup.limiter:g}, "
@@ -222,7 +229,7 @@ def replay(trial, model, *, diagnostics_dir=None, rotor_recording=None):
     reason, predicted = simulate(trial.setup, model, trial.gains, trial.initial_angle(),
                                  timestamps=times, references=references, trace=trace,
                                  telemetry=telemetry, **trial.position_inputs())
-    position = effective_mode("auto", rpm) == "position"
+    position = trial.setup.mode == "position"
     detail, rotor_ok, firmware = "", True, None
     if position:
         timing = "recorded write timing" if trial.position_initial is not None else "legacy approximate timing"
@@ -570,7 +577,8 @@ def measured_current_replay(trials, *, recorder_dir=None):
 
 
 def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None):
-    position = bool(trials) and effective_mode("auto", trials[0].setup.rpm) == "position"
+    mode = trials[0].setup.mode if trials else None
+    position = mode == "position"
     cohort, coverage = trials, []
     if position and recorder_dir is not None:
         cohort = [trial for trial in trials if trial.metrics() is None or (
@@ -593,6 +601,8 @@ def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=No
         raise ValueError("need more independent fixed-gain runs for training and holdout")
     if len({trial.gains for trial in (*training, *held_out)}) < 2:
         raise ValueError("need reference runs at a second gain pair")
+    if mode == "velocity" and len({trial.gains for trial in training}) < 2:
+        raise ValueError("velocity PSO needs repeated reference runs at two gain pairs for training and holdout")
     if recorder_dir is not None:
         training = recorded_trials(training, recorder_dir, "training", check_cancel=check_cancel)
         if len(training) < 2:
@@ -619,10 +629,10 @@ def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=No
             failures.append(message)
             failed_setups[trial.setup] += 1
     evidence = {setup: repeats for setup, repeats in passing.items()
-                if len(repeats) >= 2 and setup not in failed_setups and setup.software_guard is None}
+                 if len(repeats) >= 2 and setup not in failed_setups and setup.qualification_allowed}
     coverage = [f"{describe_setup(setup)} · {len(passing.get(setup, ()))} passing clean holdouts "
                 f"(2 required) · {failed_setups[setup]} failed checks"
-                for setup in dict.fromkeys(trial.setup for trial in held_out) if setup.software_guard is None]
+                for setup in dict.fromkeys(trial.setup for trial in held_out) if setup.qualification_allowed]
     if report is not None:
         report({"failures": failures, "prediction_errors": errors, "coverage": coverage})
     else:
@@ -676,7 +686,7 @@ class Selection(NamedTuple):
 def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None):
     targets = validation_speeds(mode)
     captured = {trial.setup.rpm for trial in trials
-                if trial.metrics() is not None and trial.setup.software_guard is None}
+                if trial.metrics() is not None and trial.setup.qualification_allowed}
     missing = [rpm for rpm in targets if rpm not in captured]
     blocks = current_limit_blocks(trials, baseline)
     if report is not None:
@@ -714,7 +724,7 @@ def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnost
         for phase in (angle, angle + 0.5):
             reason, before = simulate(setup, model, baseline, phase)
             if reason != "user_stop" or before is None:
-                if mode == "position":
+                if mode != "torque":
                     excluded.append(f"{describe_setup(setup)} · saved-gain simulation failed at "
                                     f"{phase:g} turns ({reason if reason != 'user_stop' else 'incomplete window'})")
                     del qualified[setup]
@@ -751,13 +761,11 @@ def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnost
             reason, predicted = simulate(setup, model, gains, phase)
             if reason != "user_stop" or predicted is None:
                 return math.inf
-            checked = zip(baseline_metrics, predicted) if mode == "position" else zip(
-                baseline_metrics[2:], predicted[2:])
-            if any(excessive_error(before, after) for before, after in checked):
+            if any(excessive_error(before, after) for before, after in zip(baseline_metrics, predicted)):
                 return math.inf
             results.append((setup.rpm, baseline_metrics, predicted))
             total += sum(predicted) / (len(predicted) * abs(setup.rpm))
-        if mode == "position" and not compare(results):
+        if not compare(results):
             return math.inf
         return total / len(comparisons)
 
@@ -773,7 +781,8 @@ def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnost
                          for setup, _, before in comparisons) / len(comparisons)
     ranked = sorted((value, tuple(map(float, gains))) for gains, value in scores.items() if value < baseline_score)[:3]
     if not ranked:
-        raise ValueError("PSO found no qualifying improvement over the current gains")
+        raise ValueError("PSO found no qualifying improvement over the current gains. "
+                         "Candidates must pass the same ripple, overshoot and tracking checks as bench validation.")
     if report is not None:
         report({"ranked": [{"gains": gains, "score": value} for value, gains in ranked], "provisional": not full})
     else:
@@ -798,10 +807,19 @@ def make_draft(mode, revision, gains):
     return {"revision": revision, "edits": dict(zip(GAIN_FIELDS[mode], gains, strict=True))}
 
 
-def reference_pair(mode, rpm, gains):
+def reference_pair(mode, rpm, gains, *, baseline=None):
     if (type(rpm) not in (float, int) or not math.isfinite(rpm)
-            or effective_mode("auto", rpm) != mode or not 0 < abs(rpm) <= max(SPEEDS[mode])):
+            or (mode != "velocity" and effective_mode("auto", rpm) != mode)
+            or not 0 < abs(rpm) <= max(SPEEDS[mode])):
         raise ValueError("Reference RPM must use the selected mode and stay within its initial validation speeds.")
+    # Capture the validated saved pair even when candidate search bounds are
+    # narrower. All other reference pairs remain constrained by those bounds.
+    if (isinstance(gains, (tuple, list)) and isinstance(baseline, (tuple, list))
+            and len(gains) == len(baseline) == 2 and tuple(gains) == tuple(baseline)
+            and all(type(value) in (float, int) and math.isfinite(value)
+                    and 0 <= value <= motor_core.FLOAT32_MAX for value in gains)
+            and gains[0] > 0 and (gains[1] > 0 or mode == "velocity")):
+        return tuple(gains)
     return bounded_pair(mode, gains)
 
 
@@ -816,8 +834,16 @@ def bounded_pair(mode, gains):
 def trial_duration(mode, rpm, cfg):
     velocity = cfg["velocity"]
     ramp = velocity["fast_vel_ramp_rate"] if (
-        mode == "torque" and abs(rpm) > velocity["fast_ramp_above_rpm"]) else velocity["vel_ramp_rate"]
+        mode in ("torque", "velocity") and abs(rpm) > velocity["fast_ramp_above_rpm"]) else velocity["vel_ramp_rate"]
     return math.ceil(abs(rpm) / (60 * ramp) + 8)
+
+
+def guarded_speed_prompt(rpm, trip):
+    message = (f"Target {rpm:+g} RPM, firmware trip ±{trip:g} RPM. "
+               "Verify the guarded bench rating covers the trip, or arm an independent "
+               "speed cutoff within the bench rating. Enter the target to confirm: ")
+    if input(message).strip() != f"{rpm:g}":
+        raise RuntimeError(f"guarded speed confirmation did not qualify for {rpm:g} RPM")
 
 
 def settled_drive(cfg, check_cancel):
@@ -859,6 +885,10 @@ def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, e
     def confirm(description):
         gains = ", ".join(f"{key} {value:g}" for key, value in draft["edits"].items())
         if approve is None:
+            if mode == "velocity" and abs(rpm) in HIGH_SPEEDS and expected_setup is None:
+                v = cfg["velocity"]
+                ceiling, _, _ = vel_m0.speed_limits(v, abs(rpm), v["max_command_rpm"], sensorless=False)
+                guarded_speed_prompt(rpm, ceiling * v["vel_limit_tolerance"])
             print(f"Trial gains {gains}")
             print(f"Capture at least {duration} s, then stop with Ctrl+C.")
             motor_core.confirm_motion(description)
@@ -871,9 +901,18 @@ def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, e
         if setup_for(cfg, rpm, period, cap) != expected_setup:
             raise RuntimeError(f"{rpm:+g} RPM admitted a different control period or torque cap than the qualified model")
 
-    control_m0.run(rpm, cfg, dev=dev, capture=True, confirm=confirm, notify=notify,
-                   check_cancel=check_capture if approve is not None else None, show_readings=emit is None,
-                   check_setup=check_setup if expected_setup is not None else None)
+    kwargs = {"dev": dev, "confirm": confirm, "notify": notify,
+              "check_cancel": check_capture if approve is not None else None, "show_readings": emit is None}
+    if mode == "velocity":
+        def check_velocity_setup(metadata):
+            if velocity_setup(cfg, rpm, metadata) != expected_setup:
+                raise RuntimeError(f"{rpm:+g} RPM velocity settings differ from the qualified model")
+
+        vel_m0.run(rpm, cfg, pso_capture=True, **kwargs,
+                   check_setup=check_velocity_setup if expected_setup is not None else None)
+    else:
+        control_m0.run(rpm, cfg, capture=True, **kwargs,
+                       check_setup=check_setup if expected_setup is not None else None)
     if check_cancel is not None:
         check_cancel()
     result = events.get("trial_result")
@@ -912,17 +951,13 @@ def bench(mode, revision, baseline, selection, history, *, capture=None, guard_s
 
     for rpm in targets:
         baseline_trial = baselines[rpm]
-        if mode == "torque" and abs(rpm) in HIGH_SPEEDS:
+        if mode in ("torque", "velocity") and abs(rpm) in HIGH_SPEEDS:
             if not compare(results):
                 raise RuntimeError(f"lower stages or guarded speed confirmation did not qualify for {rpm} RPM")
             if guard_stage is not None:
                 guard_stage(rpm)
             else:
-                trip = baseline_trial.setup.trip * 60
-                if input(f"Target {rpm:+g} RPM, firmware trip ±{trip:g} RPM. "
-                         "Verify the guarded bench rating covers the trip, or arm an independent "
-                         "speed cutoff within the bench rating. Enter the target to confirm: ").strip() != str(rpm):
-                    raise RuntimeError(f"guarded speed confirmation did not qualify for {rpm} RPM")
+                guarded_speed_prompt(rpm, baseline_trial.setup.trip * 60)
         before = baseline_trial.metrics()
         for attempt in (1, 2):
             trial = capture(mode, rpm, make_draft(mode, revision, selection.gains),
@@ -990,7 +1025,8 @@ def main():
         print(f"Current {mode} gains: {make_draft(mode, revision, baseline)['edits']}")
         if args.reference is not None:
             rpm = args.reference
-            reference = reference_pair(mode, rpm, args.gains if args.gains is not None else baseline)
+            reference = reference_pair(mode, rpm, args.gains if args.gains is not None else baseline,
+                                       baseline=baseline)
             run_trial(mode, rpm, make_draft(mode, revision, reference))
         else:
             trials = load_trials(mode, cfg, logs_dir=args.logs_dir)

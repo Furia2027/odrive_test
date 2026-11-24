@@ -27,7 +27,7 @@ class PsoPanel:
         ttk.Label(header, text="M0 · PSO tuning", style="Section.TLabel").pack(side="left")
         self.close_button = ttk.Button(header, text="Close", command=close)
         self.close_button.pack(side="right")
-        self.mode_picker = ttk.Combobox(body, textvariable=self.mode, values=("Position", "Torque"),
+        self.mode_picker = ttk.Combobox(body, textvariable=self.mode, values=("Position", "Torque", "Velocity"),
                                         state="readonly", width=12)
         self.mode_picker.pack(fill="x", pady=(5, 4))
         self.mode_picker.bind("<<ComboboxSelected>>", lambda _event: start("pso_info"))

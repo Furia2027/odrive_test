@@ -198,7 +198,7 @@ samples and is enabled by default. Use `--no-capture` to skip it.
 ### M0 gain tuning from CSV logs
 
 In ODrive Bench, select M0 and open **PSO tuning** below **Tune parameters**.
-Choose Position or Torque, then **Analyze logs** to see model checks and
+Choose Velocity, Position, or Torque, then **Analyze logs** to see model checks and
 missing signed speeds. **Capture reference** records a timed run at a
 signed RPM using the displayed gains. **Validate finalist** repeats the
 offline check and requires a fresh confirmation for every motion trial.
@@ -213,12 +213,20 @@ Run the offline tuner with the bench environment's NumPy installation.
 ```bash
 .venv/bin/python -m pso.pso_m0 position
 .venv/bin/python -m pso.pso_m0 torque
+.venv/bin/python -m pso.pso_m0 velocity
 ```
 
-Position tuning searches `controller.pos_gain` and
+Velocity tuning searches the drive's `velocity.vel_gain` and
+`velocity.vel_integrator_gain`. Position tuning searches `controller.pos_gain` and
 `velocity.position_vel_gain`. Torque tuning searches `torque.kp` and
 `torque.ki`. The tuner fits compatible, completed trials in `logs/` and
 reports held-out model errors and signed speeds that still need evidence.
+All three modes reject predicted gain pairs that fail the bench criteria: at least
+10% lower median speed ripple and overshoot, with no material regression in
+the other tracking metrics. Improved ramp or average tracking alone does not
+qualify a torque pair whose ripple stays unchanged. Ripple here is the
+standard deviation of count-derived RPM in the fixed plateau window, not
+peak-to-peak variation.
 Use `--logs-dir DIR` to analyze archived CSVs in place. Torque optimization
 can show provisional rankings at independently qualified low or moderate
 signed targets. These rankings are for offline review. A torque finalist
@@ -230,6 +238,30 @@ Analysis keeps repeated holdouts and reports current-limit fault masks.
 A current-limit fault blocks the affected signed target and runtime setup
 until two later, complete fault-free captures match the saved gains and
 that setup.
+
+#### Velocity PSO
+
+In the PSO panel choose **Velocity** and use **Capture reference** for M0
+fixed-target encoder runs. Capture at least two runs at the saved pair and
+two at a second gain pair at an approved signed target. The tuner fits an
+ODrive firmware PI approximation using the recorded encoder and current.
+Its initial search ranges are 0.0125–0.10 for `vel_gain` and 0.0625–0.50
+for `vel_integrator_gain` around the shipped 0.05 and 0.25.
+
+The CLI takes the same recordings and gain order:
+
+```bash
+.venv/bin/python -m pso.pso_m0 velocity --reference 1000
+.venv/bin/python -m pso.pso_m0 velocity --logs-dir /path/to/recordings
+```
+
+Velocity candidates are provisional until qualifying evidence covers both
+signs of 500, 1000, and 2000 RPM. The 2000 RPM stage uses the guarded-speed
+confirmation. Bench validation tests the finalist before offering to save
+the two velocity gains. Earlier ordinary velocity CSVs lack the torque
+calibration, encoder counts, and post-stop fault fields used by PSO. Record
+fresh runs through **Capture reference**. Ripple above the USB sample
+bandwidth cannot be qualified from these CSVs.
 
 Position replay checks raw count-based RPM at the original CSV timestamps,
 the four tracking metrics, a 250 ms speed-trend RMSE, and the dominant
@@ -312,6 +344,9 @@ Use `--reference RPM` for one supervised fixed-target capture. Add
 `--gains FIRST SECOND` to test a pair in the order listed above. Stop with
 Ctrl+C after the capture duration shown in the confirmation prompt. The
 reference applies its gains in memory for that run.
+The current saved pair may be captured even when it is outside the candidate
+search bounds, so the tuner can obtain a comparable baseline. Alternate
+reference pairs and generated finalists must stay within the search bounds.
 Start qualification with two synchronized captures per gain pair and
 direction at +30 and −30 RPM, using the saved pair and `--gains 8.0 0.20`
 at the same admitted period and torque cap. Two passing holdouts per signed

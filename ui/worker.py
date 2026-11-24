@@ -238,7 +238,7 @@ def perform_pso(action, rpm, operator, options):
 
     mode = options.get("mode")
     if mode not in pso.SPEEDS:
-        raise ValueError("Choose Position or Torque for PSO tuning.")
+        raise ValueError("Choose Position, Torque, or Velocity for PSO tuning.")
     snapshot = tuning.snapshot(0, mode)
     revision = snapshot["revision"]
 
@@ -283,7 +283,9 @@ def perform_pso(action, rpm, operator, options):
         return trial
 
     if action == "pso_reference":
-        reference = pso.reference_pair(mode, rpm, options.get("gains", baseline))
+        reference = pso.reference_pair(mode, rpm, options.get("gains", baseline), baseline=baseline)
+        if mode == "velocity" and abs(rpm) in pso.HIGH_SPEEDS:
+            guarded_speed = int(rpm)
         capture(mode, rpm, pso.make_draft(mode, revision, reference))
         return
 
