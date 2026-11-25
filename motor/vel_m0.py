@@ -125,7 +125,7 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         ensure_idle(dev, cfg)
         check_power(dev, cfg)
         a = select_axis(dev, cfg)
-        if a.encoder.config.mode == ENCODER_MODE_SPI_ABS_AMS:
+        if cfg.get("encoder_mode") == "ams_spi" or a.encoder.config.mode == ENCODER_MODE_SPI_ABS_AMS:
             raise RuntimeError("The sensorless bench test requires the incremental configuration. "
                                "Connect the A/B encoder and run .venv/bin/python -m motor.calibrate_m0 first.")
         confirm(f"{mode} {axis_name(cfg)} | target {rpm:+.1f} RPM | keep shaft unloaded and stationary")

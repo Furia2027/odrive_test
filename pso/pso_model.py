@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
-from odrive.enums import MOTOR_ERROR_CURRENT_LIMIT_VIOLATION
+from odrive.enums import ENCODER_MODE_INCREMENTAL, MOTOR_ERROR_CURRENT_LIMIT_VIOLATION
 
 from motor import control_m0 as position
 from motor import torque_m0 as torque
@@ -344,12 +344,12 @@ def read_trial(path, mode, cfg):
     old, meta = header["config"], header["trial"]
     if not compatible_config(old, cfg) or "live_ceiling_rpm" in meta:
         raise ValueError("different hardware, protection settings, or live target")
-    profile = cfg.get("pso_encoder", "incremental")
-    if old.get("pso_encoder", "incremental") != profile:
+    expected = pso_encoder_identity(cfg)
+    if pso_encoder_identity(old) != expected:
         raise ValueError("different PSO encoder profile")
     encoder = meta.get("encoder_mode"), meta.get("encoder_cpr")
-    if profile != "incremental" or "encoder_mode" in meta or "encoder_cpr" in meta:
-        if any(type(value) is not int for value in encoder) or encoder != pso_encoder_identity(cfg):
+    if expected[0] != ENCODER_MODE_INCREMENTAL or "encoder_mode" in meta or "encoder_cpr" in meta:
+        if any(type(value) is not int for value in encoder) or encoder != expected:
             raise ValueError("missing or mismatched encoder mode/CPR; record a fresh reference")
     if mode == "velocity":
         setup = velocity_setup(cfg, rpm, meta)

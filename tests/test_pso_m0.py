@@ -36,9 +36,17 @@ def example(setup, gains, metrics=Metrics(10, 10, 3, 1), *, number=0, faults=Non
 
 
 class PsoTest(unittest.TestCase):
+    def setUp(self):
+        cfg = json.loads(motor_core.CONFIG_PATH.read_text())
+        for key in ("encoder_mode", "spi_cs_gpio"):
+            cfg["axes"]["m0"].pop(key, None)
+        path = Path(self.enterContext(TemporaryDirectory())) / "motor_config.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.enterContext(patch.object(motor_core, "CONFIG_PATH", path))
+
     def test_spi_profile_scales_all_pso_modes_and_checks_capture_identity(self):
         incremental = motor_core.load_config()
-        spi = {**incremental, "pso_encoder": "as5047p_spi"}
+        spi = {**incremental, "encoder_mode": "ams_spi", "spi_cs_gpio": 4}
         settings = {"input_mode": "VEL_RAMP", "torque_cap_nm": 1.0, "motor_direction": -1,
                     "inertia": 0.0, "torque_constant_nm_per_a": 0.06}
         self.assertEqual(velocity_setup(spi, 30, settings).cpr, 16384)
@@ -430,7 +438,8 @@ class PsoTest(unittest.TestCase):
                 writer = csv.DictWriter(stream, fieldnames=dict.fromkeys(k for row in rows for k in row))
                 writer.writeheader()
                 writer.writerows(rows)
-            spi_trial = read_trial(path, "position", spi)
+            configured_spi = {**cfg, "encoder_mode": "ams_spi", "spi_cs_gpio": 4}
+            spi_trial = read_trial(path, "position", configured_spi)
             self.assertTrue(spi_trial.clean, spi_trial.waveform_issue)
             self.assertEqual(spi_trial.setup, setup._replace(cpr=16384))
             self.assertIsNotNone(spi_trial.host_current_windows, spi_trial.recorder_issue)

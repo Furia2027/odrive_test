@@ -82,6 +82,8 @@ class Axis:
 class ODriveTest(unittest.TestCase):
     def setUp(self):
         self.raw = json.loads(core.CONFIG_PATH.read_text())
+        for key in ("encoder_mode", "spi_cs_gpio"):
+            self.raw["axes"]["m0"].pop(key, None)
         self.raw["axes"]["m0"]["torque"] = {"torque_limit_nm": 0.10, "kp": 0.02, "ki": 0.05}
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temp)
@@ -617,6 +619,46 @@ class ODriveTest(unittest.TestCase):
                 control.run(10, cfg, dev, confirm=confirm, pso_capture=True)
         confirm.assert_called_once()
         self.assertEqual(dev.axis0.requests, [])
+
+    def test_configured_spi_drives_cli_and_blocks_a_b_calibration(self):
+        self.raw["axes"]["m0"].update(encoder_mode="ams_spi", spi_cs_gpio=5)
+        self.save()
+        cfg = core.load_config()
+        dev = self.board(cfg)
+        core.configure_for_calibration(dev, cfg)
+        with self.assertRaisesRegex(RuntimeError, "encoder mode differs from JSON"):
+            core.preflight(dev, cfg)
+        with self.assertRaisesRegex(RuntimeError, "configured SPI encoder"):
+            calibrate_m0.calibrate(cfg, allow_encoder_switch=False)
+        with self.assertRaisesRegex(ValueError, "differs from spi_cs_gpio"):
+            calibrate_m0.calibrate(cfg, spi_cs_gpio=4)
+
+        dev.axis0.encoder.pos_abs = 0
+        dev.axis0.encoder.spi_error_rate = 0.0
+        with (patch.object(sys, "argv", ["calibrate_m0"]),
+              patch.object(calibrate_m0, "find_odrive", return_value=dev),
+              patch.object(calibrate_m0, "save_and_reboot", return_value=dev) as flash,
+              patch.object(calibrate_m0, "confirm_motion", side_effect=[None, KeyboardInterrupt()]),
+              patch.object(calibrate_m0, "calibrate_step") as powered):
+            with self.assertRaises(KeyboardInterrupt):
+                calibrate_m0.main()
+        flash.assert_called_once_with(dev, cfg, changing_encoder=True)
+        powered.assert_not_called()
+        e = dev.axis0.encoder.config
+        self.assertEqual((e.mode, e.cpr, e.abs_spi_cs_gpio_pin), (ENCODER_MODE_SPI_ABS_AMS, 16384, 5))
+        self.assertEqual(dev.axis0.requests, [])
+        e.abs_spi_cs_gpio_pin = 4
+        with self.assertRaisesRegex(RuntimeError, "chip-select GPIO differs from JSON"):
+            core.preflight(dev, cfg)
+
+    def test_configured_spi_requires_valid_gpio(self):
+        self.raw["axes"]["m0"]["encoder_mode"] = "ams_spi"
+        for pin in (None, True, 9):
+            with self.subTest(pin=pin):
+                self.raw["axes"]["m0"]["spi_cs_gpio"] = pin
+                self.save()
+                with self.assertRaisesRegex(ValueError, "spi_cs_gpio"):
+                    core.load_config()
 
     def test_invalid_pso_encoder_profile_is_rejected(self):
         self.raw["axes"]["m0"]["pso_encoder"] = "hall"

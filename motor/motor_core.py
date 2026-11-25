@@ -150,6 +150,13 @@ def validate_config(raw, axis_index, *, read_only=False):
     if "pso_encoder" in cfg and (axis_index != 0 or
             cfg["pso_encoder"] not in ("incremental", "as5047p_spi")):
         raise ValueError("axes.m0.pso_encoder must be incremental or as5047p_spi")
+    mode, pin = cfg.get("encoder_mode"), cfg.get("spi_cs_gpio")
+    if "encoder_mode" in cfg and mode not in ("incremental", "ams_spi"):
+        raise ValueError("encoder_mode must be incremental or ams_spi")
+    if pin is not None and (type(pin) is not int or not 1 <= pin <= 8):
+        raise ValueError("spi_cs_gpio must be a GPIO number from 1 to 8")
+    if mode == "ams_spi" and (axis_index != 0 or not cfg["encoder_present"] or pin is None):
+        raise ValueError("ams_spi requires an encoder on M0 and a configured spi_cs_gpio")
     if read_only:
         timeout = cfg["runtime"].get("discovery_timeout_s")
         if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
@@ -337,14 +344,22 @@ def verify_configuration(dev, cfg):
     if not cfg["encoder_present"]:
         raise RuntimeError(f"{axis_name(cfg)} requires a configured encoder for closed-loop velocity")
     verify_board(dev, cfg)
-    ensure_idle(dev, cfg)
-    check_power(dev, cfg)
     a = select_axis(dev, cfg)
     h = cfg["hardware"]
     mode = a.encoder.config.mode
     absolute = cfg["axis_index"] == 0 and mode == ENCODER_MODE_SPI_ABS_AMS
-    repair = ("run .venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio" if absolute
-              else f"run .venv/bin/python -m motor.calibrate_m0 --axis {cfg['axis_index']}")
+    configured_mode = cfg.get("encoder_mode")
+    repair = (f"run .venv/bin/python -m motor.calibrate_m0 --axis {cfg['axis_index']}"
+              if configured_mode or not absolute else
+              "run .venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio")
+    if configured_mode:
+        expected_mode, _ = pso_encoder_identity(cfg)
+        if mode != expected_mode:
+            raise RuntimeError(f"Drive encoder mode differs from JSON ({configured_mode}); {repair}")
+        if absolute and a.encoder.config.abs_spi_cs_gpio_pin != cfg["spi_cs_gpio"]:
+            raise RuntimeError(f"SPI chip-select GPIO differs from JSON; {repair}")
+    ensure_idle(dev, cfg)
+    check_power(dev, cfg)
     if ((not absolute and mode != ENCODER_MODE_INCREMENTAL)
             or a.encoder.config.use_index
             or a.encoder.config.zero_count_on_find_idx
@@ -386,7 +401,8 @@ def valid_encoder_calibration(axis):
 
 
 def pso_encoder_identity(cfg):
-    if cfg.get("pso_encoder") == "as5047p_spi":
+    mode = cfg.get("encoder_mode")
+    if mode == "ams_spi" or (mode is None and cfg.get("pso_encoder") == "as5047p_spi"):
         return ENCODER_MODE_SPI_ABS_AMS, AMS_SPI_CPR
     return ENCODER_MODE_INCREMENTAL, cfg["hardware"]["cpr"]
 
@@ -398,13 +414,14 @@ def preflight(dev, cfg, *, pso_capture=False):
         expected = pso_encoder_identity(cfg)
         actual = (encoder_mode, a.encoder.config.cpr)
         if actual != expected:
-            profile = cfg.get("pso_encoder", "incremental")
+            profile = cfg.get("encoder_mode", cfg.get("pso_encoder", "incremental"))
             raise RuntimeError(f"PSO encoder profile {profile} requires mode {expected[0]} and "
                                f"{expected[1]} CPR. Drive reports mode {actual[0]} and {actual[1]} CPR.")
     absolute = encoder_mode == ENCODER_MODE_SPI_ABS_AMS
     if (a.motor.config.pre_calibrated != absolute or a.encoder.config.pre_calibrated != absolute
             or not valid_motor_calibration(a, cfg) or not valid_encoder_calibration(a)):
-        script = (".venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio" if absolute
+        script = (".venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio"
+                  if absolute and "encoder_mode" not in cfg
                   else f".venv/bin/python -m motor.calibrate_m0 --axis {cfg['axis_index']}")
         raise RuntimeError(f"{axis_name(cfg)} needs motor and encoder calibration. Run {script}.")
     if not math.isfinite(a.encoder.pos_estimate) or not math.isfinite(a.encoder.vel_estimate):

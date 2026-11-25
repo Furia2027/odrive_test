@@ -103,6 +103,7 @@ class TuningSaveTest(unittest.TestCase):
         self.assertTrue(all(not field["editable"] for field in tuning.editor_snapshot(1, "velocity")["advanced"]))
         raw = json.loads(self.original)
         raw["axes"]["m1"] = json.loads(json.dumps(raw["axes"]["m0"]))
+        raw["axes"]["m1"].update(encoder_mode="incremental", spi_cs_gpio=None)
         raw["axes"]["m1"]["safety"]["operating_max_v"] = 27.7
         self.path.write_text(json.dumps(raw))
         previous = self.path.read_bytes()

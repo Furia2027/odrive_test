@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Clear faults and calibrate the selected ODrive axis with an incremental encoder."""
+"""Clear faults and calibrate the selected ODrive axis using motor_config.json."""
 import argparse
 import math
 import time
@@ -16,7 +16,7 @@ from .motor_core import (
     load_config, find_odrive, verify_board, ensure_idle, check_power,
     configure_for_calibration, safe_idle, no_faults, fault_codes, confirm_motion,
     valid_motor_calibration, valid_encoder_calibration, axis_name, select_axis,
-    firmware_options, exclusive_motion, verify_configuration, preflight, AMS_SPI_CPR,
+    firmware_options, exclusive_motion, verify_configuration, preflight, AMS_SPI_CPR, pso_encoder_identity,
 )
 
 STARTUP_MOTION = (
@@ -130,7 +130,16 @@ def spi_diagnostics(encoder):
 
 @exclusive_motion()
 def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None, check_cancel=None):
+    mode = cfg.get("encoder_mode")
+    if mode == "ams_spi":
+        if spi_cs_gpio is not None and spi_cs_gpio != cfg["spi_cs_gpio"]:
+            raise ValueError("--cs-gpio differs from spi_cs_gpio in motor_config.json")
+        spi_cs_gpio = cfg["spi_cs_gpio"]
+    elif mode == "incremental" and spi_cs_gpio is not None:
+        raise ValueError("Set encoder_mode to ams_spi in motor_config.json for SPI calibration")
     absolute = spi_cs_gpio is not None
+    if absolute and not allow_encoder_switch:
+        raise RuntimeError("Run motor.calibrate_m0 to calibrate the configured SPI encoder.")
     if absolute and (cfg["axis_index"] != 0 or not cfg["encoder_present"]):
         raise ValueError("AMS SPI calibration requires an encoder configured on M0")
     dev = find_odrive(cfg)
@@ -272,7 +281,7 @@ def main(*, absolute=False):
     parser.add_argument("--axis", type=int, choices=(0,) if absolute else (0, 1), default=0)
     if absolute:
         parser.add_argument("--cs-gpio", type=int, choices=range(1, 9),
-                            help="GPIO wired to the encoder's CSn (required for calibration)")
+                            help="GPIO wired to CSn for configurations without encoder_mode")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-config", action="store_true",
                         help="Read firmware property availability without changing settings or moving")
@@ -281,16 +290,19 @@ def main(*, absolute=False):
     action.add_argument("--calibrate", action="store_true",
                         help="Clear faults and calibrate the selected axis (default)")
     args = parser.parse_args()
-    if absolute and not (args.check_config or args.clear) and args.cs_gpio is None:
-        parser.error("calibration requires --cs-gpio with the GPIO wired to the encoder's CSn")
     cfg = load_config(args.axis, read_only=args.check_config or args.clear)
     if args.check_config:
         dev = find_odrive(cfg)
         verify_board(dev, cfg)
         axis = select_axis(dev, cfg)
-        if absolute:
+        mode = cfg.get("encoder_mode")
+        if mode:
+            _, cpr = pso_encoder_identity(cfg)
+            chip_select = f" | CS GPIO{cfg['spi_cs_gpio']}" if mode == "ams_spi" else ""
+            print(f"Configured {axis_name(cfg)} encoder {mode} | CPR {cpr}{chip_select}")
+        if absolute or mode:
             e = axis.encoder.config
-            print(f"M0 encoder mode {e.mode} | CPR {e.cpr} | CS GPIO{e.abs_spi_cs_gpio_pin}")
+            print(f"Live {axis_name(cfg)} encoder mode {e.mode} | CPR {e.cpr} | CS GPIO{e.abs_spi_cs_gpio_pin}")
             if e.mode == ENCODER_MODE_SPI_ABS_AMS:
                 spi_diagnostics(axis.encoder)
             print(f"Pre-calibrated motor: {axis.motor.config.pre_calibrated} | encoder: {e.pre_calibrated}")
@@ -299,6 +311,10 @@ def main(*, absolute=False):
     elif args.clear:
         clear_errors(cfg)
     elif absolute:
+        if cfg.get("encoder_mode") == "incremental":
+            parser.error("set encoder_mode to ams_spi in motor_config.json for SPI calibration")
+        if args.cs_gpio is None and cfg.get("encoder_mode") != "ams_spi":
+            parser.error("calibration requires --cs-gpio or an ams_spi configuration in motor_config.json")
         calibrate(cfg, spi_cs_gpio=args.cs_gpio)
     else:
         calibrate(cfg)

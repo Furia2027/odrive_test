@@ -148,11 +148,12 @@ to a free GPIO on the clone. The legacy ODrive guide specifies tying AMS
 MOSI to 3.3 V. Check magnet centering and spacing against the sensor
 datasheet. [ODrive v0.5.1 SPI wiring](https://github.com/odriverobotics/ODrive/blob/fw-v0.5.1/docs/encoders.md#spi-encoders)
 
-Run the shared calibration command using the GPIO wired to CSn.
-This example uses GPIO4.
+In `motor_config.json`, set `axes.m0.encoder_mode` to `"ams_spi"` and
+`axes.m0.spi_cs_gpio` to the GPIO wired to the encoder's CSn. Hall starts
+with GPIO4. Verify that it matches the wiring, then run:
 
 ```bash
-.venv/bin/python -m motor.calibrate_m0_x --cs-gpio 4
+.venv/bin/python -m motor.calibrate_m0
 ```
 
 The command applies AMS SPI mode at 16,384 counts per turn and reboots.
@@ -165,14 +166,15 @@ calibration. The shaft can move during those powered steps. After they pass,
 the command saves the calibration and verifies readiness after reboot. ODrive
 saves the whole board configuration to flash.
 
-Use `.venv/bin/python -m motor.calibrate_m0_x --check-config` for live diagnostics
-or `.venv/bin/python -m motor.calibrate_m0_x --clear` to clear M0 faults. Velocity,
+Use `.venv/bin/python -m motor.calibrate_m0 --check-config` to compare the
+configured and live encoder settings, or use `--clear` to clear M0 faults. Velocity,
 teleop, position, and torque commands use the active encoder. The SPI angle
 is absolute within one revolution.
 
-To return to A/B feedback, reconnect the quadrature encoder and run
-`.venv/bin/python -m motor.calibrate_m0`. It saves the mode change, reboots, and then calibrates
-in RAM. Repeat A/B calibration after each boot. Use A/B mode for the
+To return to A/B feedback, set `encoder_mode` to `"incremental"`, set
+`hardware.cpr` to the A/B encoder's counts per revolution, reconnect the
+quadrature encoder, and run `.venv/bin/python -m motor.calibrate_m0`.
+The command saves the mode change, reboots, and calibrates in RAM. Repeat A/B calibration after each boot. Use A/B mode for the
 sensorless bench test.
 
 In the velocity console, enter a signed RPM and press Enter again to confirm
@@ -239,11 +241,9 @@ Velocity tuning searches the drive's `velocity.vel_gain` and
 `torque.ki`. The tuner fits compatible, completed trials in `logs/` and
 reports held-out model errors and signed speeds that still need evidence.
 
-For AS5047P tuning, add `"pso_encoder": "as5047p_spi"` inside `axes.m0` in
-this worktree's `motor_config.json`. The default is `incremental`.
-`hardware.cpr` remains the A/B resolution. Both the CLI and GUI validate
-the live mode and resolution before arming. SPI analysis requires fresh
-captures recorded with the SPI profile and matching encoder tags.
+PSO uses the encoder selected in `axes.m0.encoder_mode`. The CLI and GUI
+check the live mode, resolution, and configured SPI chip-select before
+motion. SPI analysis requires captures with matching encoder tags.
 After calibration and reboot, start with a supervised +10 RPM Position
 reference. Check the clean stop and USB capture result before collecting
 the other qualification runs.

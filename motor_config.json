@@ -1,6 +1,7 @@
 {
   "_instructions": [
     "Use --axis 0 (default) or --axis 1. Repeat incremental encoder calibration after each boot.",
+    "For M0 SPI, set encoder_mode to ams_spi and spi_cs_gpio to the GPIO wired to CSn. hardware.cpr is the A/B resolution.",
     "Calibration can turn the shaft. Keep the motor unloaded and guarded.",
     "M1 starts disabled. Verify wiring and fill in the required M1 settings before setting hardware_verified true.",
     "See README.md for units and optional null values. Shared DC-bus settings are in board.",
@@ -31,6 +32,8 @@
   },
   "axes": {
     "m0": {
+      "encoder_mode": "ams_spi",
+      "spi_cs_gpio": 4,
       "torque": {
         "torque_limit_nm": 1.0,
         "kp": 0.02,

@@ -64,6 +64,8 @@ def drive_status():
             try:
                 if not idle:
                     raise RuntimeError("Both axes must be IDLE.")
+                if settings.get("encoder_mode") == "ams_spi":
+                    raise RuntimeError("Run motor.calibrate_m0 to calibrate the configured SPI encoder.")
                 if not settings["encoder_present"] or axis.encoder.config.mode != ENCODER_MODE_INCREMENTAL:
                     raise RuntimeError("A/B calibration requires an existing incremental encoder configuration.")
                 core.check_power(dev, settings)
