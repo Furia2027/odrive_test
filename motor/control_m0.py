@@ -9,6 +9,8 @@ import time
 
 from odrive.enums import AXIS_STATE_CLOSED_LOOP_CONTROL, CONTROL_MODE_POSITION_CONTROL, INPUT_MODE_PASSTHROUGH
 
+from pso.usb_recorder import HEADER as HOST_HEADER, HostCapture, admit_host_capture
+
 from .m0_display import VELOCITY_COLUMNS
 from .live import POSITION_BOUNDARY_RPM, TARGET_COLUMNS, effective_mode, slew_rpm
 from .motor_core import (
@@ -59,7 +61,7 @@ POSITION_CAPTURE_COLUMNS = tuple(
 
 @exclusive_motion()
 def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel=None,
-                 live=None, notify=None, show_readings=None, check_setup=None):
+                 live=None, notify=None, show_readings=None, check_setup=None, recorder_seconds=None):
     settings = torque.validate_trial(rpm, cfg)
     if abs(rpm) >= POSITION_BOUNDARY_RPM:
         raise ValueError(f"Position trials require a target below {POSITION_BOUNDARY_RPM:g} RPM")
@@ -73,7 +75,13 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
     axis = preflight(dev, cfg)
     check_faults(fault_codes(dev.axis1, sensorless=True), "ODrive M1 reported a fault")
     reader = partial(torque.read_feedback, include_position=True)
-    period = torque.admit_control_period(dev, axis, reader=reader)
+    recorder = None
+    if recorder_seconds is None:
+        period = torque.admit_control_period(dev, axis, reader=reader)
+    else:
+        period, rate, gap = admit_host_capture(dev, cfg, reader, check_cancel=check_cancel)
+        print(f"Position host USB timing: {1 / period:g} Hz control, {rate:.1f} rows/s, max gap {gap:.2f} ms.",
+              flush=True)
     watchdog = min(s["watchdog_timeout"], 0.15)
     if watchdog <= 2 * period:
         raise RuntimeError("Position trial watchdog must exceed two control periods")
@@ -86,10 +94,11 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
     speed_limit, _, _ = speed_limits(v, ceiling, v["max_command_rpm"], sensorless=False)
     live_prompt = live.confirmation(ramp) if live is not None else ""
     initial_rpm = live.start_rpm if live is not None else rpm
+    host_prompt = " | laptop USB recorder" if recorder_seconds is not None else ""
     (confirm or confirm_motion)(
         f"POSITION M0 | target {initial_rpm:+g} RPM | position gain {position_gain:g} s⁻¹ | "
         f"velocity P {velocity_gain:g} | trial torque cap {cap:.3g} N·m | "
-        f"firmware overspeed trip {speed_limit * v['vel_limit_tolerance']:g} RPM | {1 / period:g} Hz{live_prompt}")
+        f"firmware overspeed trip {speed_limit * v['vel_limit_tolerance']:g} RPM | {1 / period:g} Hz{live_prompt}{host_prompt}")
     axis = preflight(dev, cfg)
     controller, motor, encoder = axis.controller, axis.motor, axis.encoder
     cpr = encoder.config.cpr
@@ -125,16 +134,24 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
     live_columns = TARGET_COLUMNS if live is not None else ()
     if live is not None:
         metadata["live_ceiling_rpm"] = ceiling
-    logger = torque.TorqueLog(POSITION_COLUMNS + live_columns, cfg=cfg, rpm=rpm, metadata=metadata,
+    columns = POSITION_COLUMNS + live_columns
+    host_fields = ()
+    if recorder_seconds is not None:
+        recorder = HostCapture(axis, recorder_seconds + 2)
+        names = {key for key, _, _ in columns}
+        host_fields = tuple(key for key in HOST_HEADER if key not in names) + ("encoder_read_elapsed_s",)
+        columns += tuple((key, "", "") for key in host_fields)
+    logger = torque.TorqueLog(columns, cfg=cfg, rpm=rpm, metadata=metadata,
                               capture=capture, mode="POSITION",
                               capture_columns=POSITION_CAPTURE_COLUMNS + tuple(c[0] for c in live_columns),
-                              hidden=POSITION_FIELDS + POSITION_TIMING_FIELDS, notify=notify, show_readings=show_readings)
+                              hidden=POSITION_FIELDS + POSITION_TIMING_FIELDS + host_fields,
+                              notify=notify, show_readings=show_readings)
     entry_cfg = {**cfg, "safety": {**s, "watchdog_timeout": watchdog},
                  "runtime": {**cfg["runtime"],
                              "closed_loop_poll_s": min(cfg["runtime"]["closed_loop_poll_s"], watchdog / 4)}}
     direction = math.copysign(1, rpm)
 
-    with torque.motion_session(dev, axis, cfg, logger, changes) as session:
+    with torque.motion_session(dev, axis, cfg, logger, changes, recorder=recorder) as session:
         if check_cancel is not None:
             check_cancel()
         print("Runs until Ctrl+C or a fault. Speed correction can apply braking torque.", flush=True)
@@ -152,6 +169,9 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
                           input_mode=INPUT_MODE_PASSTHROUGH, check_cancel=check_cancel)
         active_position, active_feedforward = controller.input_pos, 0.0
         started = session.started = time.monotonic()
+        if recorder is not None:
+            recorder.start(started)
+            recorder.initial()
         if not math.isclose(axis.config.watchdog_timeout, watchdog, rel_tol=1e-6):
             raise RuntimeError("Position trial watchdog setting did not take effect")
         # Firmware re-anchors its position target at closed-loop entry.
@@ -161,6 +181,8 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
         reference, last_count, previous = initial.position, initial.count, initial.sampled_at
         if notify:
             notify("running", None)
+        if recorder is not None:
+            recorder.cycle(started, period, 0)
         tick, counts, setpoint = 1, 0, 0.0
         signed_rpm = 0.0
         progress_since = None
@@ -255,17 +277,21 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
                 pos_before - started, pos_after - started, vel_before - started, vel_after - started,
                 feedback.iq_measured_at - started,
                 *(live.values() if live is not None else ()),
+                *((None,) * (len(host_fields) - 1) + (feedback.encoder_at - started,) if host_fields else ()),
             ), feedback.errors, sampled_utc)
             active_position, active_feedforward = reference, feedforward
             last_count, previous = count, now
+            if recorder is not None:
+                recorder.cycle(release, period, tick)
             tick += 1
 
 
 def run(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel=None, live=None, notify=None,
-        show_readings=None, check_setup=None):
+        show_readings=None, check_setup=None, recorder_seconds=None):
     runner = run_position if effective_mode("auto", rpm) == "position" else torque.run
+    recorder_options = {"recorder_seconds": recorder_seconds} if recorder_seconds is not None else {}
     return runner(rpm, cfg, dev, capture=capture, confirm=confirm, check_cancel=check_cancel,
-                  live=live, notify=notify, show_readings=show_readings, check_setup=check_setup)
+                  live=live, notify=notify, show_readings=show_readings, check_setup=check_setup, **recorder_options)
 
 
 def main():

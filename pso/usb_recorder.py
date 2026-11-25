@@ -9,11 +9,17 @@ import sys
 import time
 from typing import NamedTuple
 
+from fibre import ChannelBrokenException
+from odrive.enums import AXIS_STATE_IDLE
+
 from motor import motor_core
 from motor.paths import LOGS
 
 
 NANOSECONDS = 1_000_000_000
+HOST_MARGIN_NS = 2_000_000
+HOST_MIN_RATE = 180
+HOST_MAX_GAP_NS = 15_000_000
 HEADER = (
     "slot", "scheduled_host_elapsed_ns",
     "encoder_host_before_ns", "encoder_shadow_count", "encoder_host_after_ns",
@@ -45,6 +51,120 @@ def read_signal(owner, name, origin):
     return Reading(before - origin, value, after - origin)
 
 
+def read_frame(encoder, current, origin, slot, scheduled, *, cutoff=None):
+    readings = []
+    for owner, key in ((encoder, "shadow_count"), (current, "Iq_setpoint"), (current, "Iq_measured")):
+        if cutoff is not None and time.monotonic_ns() >= cutoff:
+            return None
+        readings.append(read_signal(owner, key, origin))
+    return Frame(slot, scheduled, *readings)
+
+
+def host_offsets(period, cycle):
+    if period == 1 / 40:
+        return (0.007, 0.011, 0.015, 0.019, 0.022)
+    return (0.007, 0.011, 0.015, 0.019, 0.023, 0.027, 0.030)[:6 if cycle % 3 == 2 else 7]
+
+
+def usable_host_frames(frames):
+    return [frame for frame in frames if frame.measured.after_ns - frame.encoder.before_ns <= HOST_MARGIN_NS]
+
+
+def check_host_cadence(frames):
+    starts = [frame.encoder.before_ns for frame in frames]
+    gaps = [b - a for a, b in zip(starts, starts[1:])]
+    if not gaps or min(gaps) <= 0:
+        raise ValueError("Host USB sample times are missing or out of order")
+    if max(gaps) > HOST_MAX_GAP_NS:
+        raise ValueError(f"Host USB sample gap {max(gaps) / 1e6:.2f} ms exceeds 15 ms")
+    rate = len(gaps) * NANOSECONDS / sum(gaps)
+    if rate < HOST_MIN_RATE:
+        raise ValueError(f"Host USB rate {rate:.1f} rows/s is below {HOST_MIN_RATE}")
+    return rate, max(gaps) / 1e6
+
+
+class HostCapture:
+    def __init__(self, axis, duration):
+        self.encoder, self.current = axis.encoder, axis.motor.current_control
+        self.duration = duration
+        self.frames = []
+        self.slots = 0
+        self.error = ""
+
+    def start(self, started):
+        self.origin = round(started * NANOSECONDS)
+        self.stop = self.origin + round(self.duration * NANOSECONDS)
+
+    def _read(self, release, cutoff):
+        slot = self.slots
+        self.slots += 1
+        if time.monotonic_ns() >= cutoff:
+            return
+        try:
+            frame = read_frame(self.encoder, self.current, self.origin, slot, release - self.origin, cutoff=cutoff)
+            if frame is not None:
+                self.frames.append(frame)
+        except (ChannelBrokenException, OSError, RuntimeError, ValueError) as exc:
+            self.error = f"Host USB read failed: {exc or type(exc).__name__}"
+
+    def initial(self):
+        self._read(self.origin, self.origin + HOST_MARGIN_NS)
+
+    def cycle(self, release, period, index):
+        if self.error:
+            return
+        deadline = round((release + period) * NANOSECONDS)
+        cutoff = deadline - HOST_MARGIN_NS
+        for offset in host_offsets(period, index):
+            scheduled = round((release + offset) * NANOSECONDS)
+            if scheduled >= self.stop or self.error:
+                break
+            delay = scheduled - time.monotonic_ns()
+            if delay > 0:
+                time.sleep(delay / NANOSECONDS)
+            self._read(scheduled, cutoff)
+            if time.monotonic_ns() >= deadline and not self.error:
+                self.error = "Host USB read reached the next Position control deadline"
+
+    def finish(self):
+        return {"source": "host_usb", "frame_count": len(self.frames),
+                "skipped": self.slots - len(self.frames), "error": self.error}, self.frames
+
+
+def admit_host_capture(dev, cfg, reader, *, check_cancel=None, seconds=2):
+    axis = dev.axis0
+    failures = []
+    for hz in (40, 30):
+        motor_core.ensure_idle(dev, cfg)
+        recorder = HostCapture(axis, seconds)
+        start, period = time.monotonic(), 1 / hz
+        recorder.start(start)
+        for tick in range(round(seconds * hz)):
+            if check_cancel is not None:
+                check_cancel()
+            release = start + tick * period
+            delay = release - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+            reader(dev, axis, expected_state=AXIS_STATE_IDLE)
+            if time.monotonic() - release > period / 2:
+                failures.append(f"{hz} Hz: Position feedback exceeded its time budget")
+                break
+            recorder.cycle(release, period, tick)
+            if recorder.error:
+                failures.append(f"{hz} Hz: {recorder.error}")
+                break
+        else:
+            try:
+                rate, gap = check_host_cadence(usable_host_frames(recorder.frames))
+            except ValueError as exc:
+                failures.append(f"{hz} Hz: {exc}")
+                continue
+            motor_core.ensure_idle(dev, cfg)
+            return period, rate, gap
+    raise RuntimeError("Position host USB timing check failed · " + " · ".join(failures))
+
+
 def capture_frames(axis, check_idle, period_ns, duration_ns):
     check_idle()
     encoder, current = axis.encoder, axis.motor.current_control
@@ -66,10 +186,7 @@ def capture_frames(axis, check_idle, period_ns, duration_ns):
             break
         # Keep the original schedule and leave a slot gap when a frame runs late.
         slot = max(slot, (now - origin) // period_ns)
-        frames.append(Frame(slot, slot * period_ns,
-                            read_signal(encoder, "shadow_count", origin),
-                            read_signal(current, "Iq_setpoint", origin),
-                            read_signal(current, "Iq_measured", origin)))
+        frames.append(read_frame(encoder, current, origin, slot, slot * period_ns))
         slot += 1
     check_idle()
     return frames

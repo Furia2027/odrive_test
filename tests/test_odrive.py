@@ -182,6 +182,7 @@ class ODriveTest(unittest.TestCase):
                 path = sorted((self.root / "logs").glob(f"m0_{pattern}_*_{start:+g}rpm.csv"))[-1]
                 with path.open() as file:
                     initial, *rows, stop = list(csv.DictReader(file))
+                rows = [row for row in rows if row["event"] == "sample"]
                 self.assertEqual(json.loads(initial["config_json"])["trial"]["live_ceiling_rpm"], high)
                 self.assertEqual((stop["stop_reason"], stop["idle_confirmed"]), ("user_stop", "True"))
                 self.assertTrue(any(row["target_sequence"] == "2" and float(row["setpoint_rpm"]) < high
@@ -287,6 +288,7 @@ class ODriveTest(unittest.TestCase):
                 path, = (self.root / "logs").glob(f"m0_position_*_{rpm:+g}rpm.csv")
                 with path.open() as file:
                     start, *samples, stop = list(csv.DictReader(file))
+                samples = [row for row in samples if row["event"] == "sample"]
                 self.assertEqual(start["control_mode"], "POSITION")
                 self.assertEqual(json.loads(start["config_json"])["trial"]["position_gain"], expected_gain)
                 self.assertEqual(json.loads(start["config_json"])["trial"]["vel_gain"], 0.10)
@@ -357,6 +359,8 @@ class ODriveTest(unittest.TestCase):
                 path = sorted((self.root / "logs").glob("m0_position_*.csv"))[-1]
                 with path.open() as file:
                     *rows, stop = list(csv.DictReader(file))
+                self.assertFalse(any(row["event"] == "host_recorder" for row in rows))
+                rows = [row for row in rows if row["event"] == "sample"]
                 self.assertEqual(stop["stop_reason"], case)
                 if case == "overspeed":
                     self.assertEqual(stop["controller_error"], str(CONTROLLER_ERROR_OVERSPEED))
@@ -368,6 +372,82 @@ class ODriveTest(unittest.TestCase):
                 self.assertEqual(axis.requests, [AXIS_STATE_CLOSED_LOOP_CONTROL, AXIS_STATE_IDLE])
                 self.assertEqual(axis.controller.input_vel, 0)
         self.assertFalse(list((self.root / "logs").glob("m0_capture_*.csv")))
+
+    def test_position_host_recorder_failure_preserves_the_normal_log(self):
+        from fibre import ChannelBrokenException
+
+        cfg = core.load_config()
+        dev = self.control_board(cfg)
+        axis = dev.axis0
+        clock = 0.0
+
+        def sleep(delay):
+            nonlocal clock
+            clock += delay
+            if axis.current_state == AXIS_STATE_CLOSED_LOOP_CONTROL and clock >= 0.06:
+                raise KeyboardInterrupt
+
+        def disconnect(*args, **kwargs):
+            self.assertEqual(axis.current_state, AXIS_STATE_CLOSED_LOOP_CONTROL)
+            self.assertEqual(axis.requests[-1], AXIS_STATE_CLOSED_LOOP_CONTROL)
+            raise ChannelBrokenException("USB disconnected")
+
+        notify = Mock()
+        with (patch.object(control, "admit_host_capture", return_value=(0.025, 200, 10)),
+              patch("pso.usb_recorder.read_frame", side_effect=disconnect),
+              patch.object(control.time, "monotonic", side_effect=lambda: clock),
+              patch.object(control.time, "monotonic_ns", side_effect=lambda: round(clock * 1e9)),
+              patch.object(control.time, "sleep", side_effect=sleep)):
+            control.run_position(30, cfg, dev, capture=False, confirm=Mock(), notify=notify, recorder_seconds=13)
+        path, = (self.root / "logs").glob("m0_position_*.csv")
+        with path.open() as stream:
+            *rows, meta, stop = list(csv.DictReader(stream))
+        self.assertTrue(any(row["event"] == "sample" for row in rows))
+        self.assertEqual(meta["event"], "host_recorder")
+        self.assertIn("USB disconnected", json.loads(meta["config_json"])["error"])
+        self.assertEqual((stop["stop_reason"], stop["idle_confirmed"]), ("user_stop", "True"))
+        self.assertEqual([call.args[0] for call in notify.call_args_list],
+                         ["csv", "running", "trial_result"])
+
+    def test_position_host_sampling_follows_control_writes_and_watchdog(self):
+        cfg = core.load_config()
+        dev = self.control_board(cfg)
+        axis = dev.axis0
+        clock = 0.0
+        cycles = []
+        recorder = Mock()
+        recorder.finish.return_value = ({"frame_count": 0, "skipped": 0}, [])
+
+        def sleep(delay):
+            nonlocal clock
+            clock += delay
+            if clock >= 0.06:
+                raise KeyboardInterrupt
+
+        def cycle(_release, _period, index):
+            cycles.append((axis.watchdog_feed.call_count, axis.controller.input_vel))
+            if index:
+                self.assertGreater(cycles[-1][0], cycles[-2][0])
+                self.assertGreater(cycles[-1][1], 0)
+
+        recorder.cycle.side_effect = cycle
+        with (patch.object(control, "admit_host_capture", return_value=(0.025, 200, 10)),
+              patch.object(control, "HostCapture", return_value=recorder),
+              patch.object(control.time, "monotonic", side_effect=lambda: clock),
+              patch.object(control.time, "sleep", side_effect=sleep)):
+            control.run_position(30, cfg, dev, capture=False, confirm=Mock(), recorder_seconds=13)
+        self.assertGreaterEqual(len(cycles), 2)
+        self.assertEqual(axis.requests, [AXIS_STATE_CLOSED_LOOP_CONTROL, AXIS_STATE_IDLE])
+
+    def test_position_pso_failed_timing_stops_before_confirmation(self):
+        cfg = core.load_config()
+        dev = self.control_board(cfg)
+        confirm = Mock()
+        with patch.object(control, "admit_host_capture", side_effect=RuntimeError("host USB timing failed")):
+            with self.assertRaisesRegex(RuntimeError, "host USB timing failed"):
+                control.run_position(30, cfg, dev, capture=False, confirm=confirm, recorder_seconds=13)
+        confirm.assert_not_called()
+        self.assertEqual(dev.axis0.requests, [])
 
     def test_control_position_late_write_skips_feedforward_and_watchdog(self):
         cfg = core.load_config()
@@ -1033,6 +1113,7 @@ class ODriveTest(unittest.TestCase):
         path = sorted((self.root / "logs").glob(f"m0_{pattern}_*.csv"))[-1]
         with path.open() as stream:
             start, *samples, stop = list(csv.DictReader(stream))
+        samples = [row for row in samples if row["event"] == "sample"]
         self.assertEqual(json.loads(start["config_json"])["trial"]["live_ceiling_rpm"], 50)
         self.assertTrue(any(float(row["setpoint_rpm"]) > 0 for row in samples))
         at_brake = [row for row in samples if row["target_sequence"] == "2"]

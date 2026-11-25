@@ -182,7 +182,7 @@ class Operator:
         if event == "running":
             self.running = True
         elif event == "trial_result":
-            self.running = False
+            self.running = self.active = False
         self.emit(event, data)
 
     def confirm(self, description):
@@ -272,8 +272,6 @@ def perform_pso(action, rpm, operator, options):
         operator.mark_approved()
 
     def notify(event, data):
-        if event == "trial_result":
-            operator.active = False
         operator.notify(event, data)
 
     def capture(mode, rpm, draft, *, expected_setup=None):
@@ -295,7 +293,7 @@ def perform_pso(action, rpm, operator, options):
     operator.check_cancel()
     trials = pso.load_trials(mode, cfg, report=report, check_cancel=operator.check_cancel)
     selection = pso.optimize(mode, trials, baseline, report=report, check_cancel=operator.check_cancel,
-                             recorder_dir=pso.position_recorder_dir(mode))
+                             host_only=mode == "position")
     operator.check_cancel()
     if action == "pso_analyze":
         if selection.full:
@@ -319,7 +317,7 @@ def perform_pso(action, rpm, operator, options):
         guarded_speed = rpm
 
     pso.bench(mode, revision, baseline, selection, trials, capture=validate_trial, guard_stage=guard_stage,
-              report=lambda row: operator.emit("pso_comparison", row))
+              report=lambda row: operator.emit("pso_comparison", row), host_only=mode == "position")
     tuning.draft_config(0, mode, pso.make_draft(mode, revision, candidate))
     if operator.ask_pso("save", baseline=baseline, gains=candidate) != "save":
         raise KeyboardInterrupt("Validated gains discarded")

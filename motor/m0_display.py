@@ -5,7 +5,7 @@ No dependencies beyond the Python standard library. Printing is intentionally
 rate-limited. Every sample is recorded to CSV.
 """
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from .paths import LOGS
 
@@ -113,6 +113,22 @@ class TelemetryTable:
 
         # Keep the CSV reasonably up to date without flushing on every sample.
         self.csv_file.flush()
+
+    def write_host_recorder(self, meta, frames, *, stop_elapsed, stop_time):
+        from pso.usb_recorder import HEADER, NANOSECONDS
+
+        self._row("host_recorder", [""] * len(self.keys), config_json=json.dumps(meta, allow_nan=False))
+        indices = [self.keys.index(key) for key in HEADER]
+        elapsed_index = self.keys.index("elapsed_s")
+        values = [""] * len(self.keys)
+        for frame in frames:
+            elapsed = (frame.encoder.before_ns + frame.encoder.after_ns) / (2 * NANOSECONDS)
+            values[elapsed_index] = elapsed
+            for index, value in zip(indices, (frame.slot, frame.scheduled_ns, *frame.encoder,
+                                              *frame.commanded, *frame.measured), strict=True):
+                values[index] = value
+            self._row("host_recorder_sample", values,
+                      utc_time=stop_time + timedelta(seconds=elapsed - stop_elapsed))
 
     def finish(self, reason, message, elapsed_s, idle, errors, *, extra=None, utc_time=None):
         values = dict(zip(self.keys, self.last_values, strict=True)) if self.last_values is not None else {}

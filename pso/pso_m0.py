@@ -89,6 +89,8 @@ def load_trials(mode, cfg, *, logs_dir=None, report=None, check_cancel=None):
                     trials.append(replace(copy, clean=False, waveform_issue="conflicting capture copies"))
     trials.sort(key=recording_order)
     for trial in trials:
+        if trial.recorder_issue:
+            issues.append(f"{trial.path.name}: {trial.recorder_issue}")
         if trial.waveform_issue:
             issues.append(f"{trial.path.name}: {trial.waveform_issue}")
         elif trial.clean and trial.metrics() is None:
@@ -152,13 +154,20 @@ def recorded_trials(trials, recorder_dir, purpose, *, check_cancel=None):
         if check_cancel is not None:
             check_cancel()
         try:
-            recording = read_recorder(recorder_dir, trial)
+            recording = trial.recorder
+            if recording is None and not trial.recorder_issue and recorder_dir is not None:
+                recording = read_recorder(recorder_dir, trial)
         except (csv.Error, OSError, KeyError, TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"{trial.path.name}: invalid synchronized recording: {exc}") from exc
         if recording is not None:
             matched.append(replace(trial, recorder=recording))
     print(f"  Synchronized recordings: {len(matched)}/{len(trials)} matched {purpose} trials")
     return matched
+
+
+def has_recording(trial, directory):
+    return trial.recorder is not None or (directory is not None
+        and not trial.recorder_issue and any(path.exists() for path in recorder_paths(directory, trial)))
 
 
 def position_recorder_dir(mode, *, logs_dir=None):
@@ -197,6 +206,29 @@ def rotor_replay(trial, model, times, references, trace, *, recorder=None):
     return reason
 
 
+def host_rotor_checks(trial, model, times, references, limit):
+    recording = trial.recorder
+    before, after = trial.host_current_windows.T
+    traces, failures = [], []
+    for label, sample_times in (("early", before), ("midpoint", recording.time), ("late", after)):
+        for hold in (False, True):
+            trace = []
+            reason, _ = simulate(trial.setup, model, trial.gains, trial.initial_angle(),
+                                 timestamps=times, references=references, trace=trace,
+                                 measured_torque=(sample_times, recording.applied),
+                                 hold_measured_torque=hold, **trial.position_inputs())
+            method = "hold" if hold else "linear"
+            if reason != "user_stop" or len(trace) != len(times):
+                failures.append(f"{label} {method}: incomplete ({reason})")
+            else:
+                error = rmse(np.asarray(trace)[:, 2], trial.speed[:len(times)])
+                if not math.isfinite(error) or error > limit:
+                    failures.append(f"{label} {method}: {error:.3g}/{limit:.3g} RPM RMSE")
+            if label == "midpoint" and not hold:
+                traces = trace
+    return traces, failures
+
+
 def firmware_torque_prediction(trial):
     if trial.position_feedback is None or trial.estimated_rpm is None or trial.torque_set is None:
         return None
@@ -212,6 +244,7 @@ def replay(trial, model, *, diagnostics_dir=None, rotor_recording=None):
     if trial.waveform_issue or len(trial.time) == 0:
         return False, "usable replay data unavailable"
     rpm = trial.setup.rpm
+    trace_limit = max(1.0, 60 / (trial.setup.cpr * trial.setup.period), 0.20 * abs(rpm))
     trace, telemetry, rotor_trace = [], [], []
     if observed is not None:
         _, settled, end = measurement_window(rpm, trial.time, trial.reference)
@@ -236,17 +269,23 @@ def replay(trial, model, *, diagnostics_dir=None, rotor_recording=None):
         detail = f" · {timing}"
         if observed is not None:
             rotor_count = np.searchsorted(times, end, side="left") + 1
-            rotor_reason = rotor_replay(trial, model, times[:rotor_count], references[:rotor_count], rotor_trace,
-                                        recorder=rotor_recording)
-            rotor_ok = rotor_reason == "user_stop" and len(rotor_trace) == rotor_count
-            source = "synchronized" if rotor_recording is not None else "native USB"
-            common = min(rotor_count, len(rotor_trace))
-            detail += f" · measured-current rotor ({source}): {rotor_reason}, {common}/{rotor_count} samples"
-            if common:
-                error = rmse(np.asarray(rotor_trace[:common])[:, 2], trial.speed[:common])
-                detail += f", {error:.3g} RPM RMSE"
-            if not rotor_ok:
-                detail += " FAIL"
+            if trial.host_current_windows is not None:
+                rotor_trace, failures = host_rotor_checks(trial, model, times[:rotor_count],
+                                                          references[:rotor_count], trace_limit)
+                rotor_ok = not failures
+                detail += " · host USB replay: " + ("; ".join(failures) + " FAIL" if failures else "6/6 timing checks passed")
+            else:
+                rotor_reason = rotor_replay(trial, model, times[:rotor_count], references[:rotor_count], rotor_trace,
+                                            recorder=rotor_recording)
+                rotor_ok = rotor_reason == "user_stop" and len(rotor_trace) == rotor_count
+                source = "synchronized" if rotor_recording is not None else "native USB"
+                common = min(rotor_count, len(rotor_trace))
+                detail += f" · measured-current rotor ({source}): {rotor_reason}, {common}/{rotor_count} samples"
+                if common:
+                    error = rmse(np.asarray(rotor_trace[:common])[:, 2], trial.speed[:common])
+                    detail += f", {error:.3g} RPM RMSE"
+                if not rotor_ok:
+                    detail += " FAIL"
             firmware = firmware_torque_prediction(trial)
             detail += (" · firmware torque from logged feedback: unavailable" if firmware is None else
                        f" · firmware torque from logged feedback: {rmse(firmware[:count], trial.torque_set[:count]):.3g} Nm RMSE")
@@ -274,7 +313,6 @@ def replay(trial, model, *, diagnostics_dir=None, rotor_recording=None):
     if not np.array_equal(simulated_time, times):
         return False, "model did not cover the recorded timestamps" + detail
     trace_rmse = float(np.sqrt(np.mean((speed[:count] - trial.speed[:count])**2)))
-    trace_limit = max(1.0, 60 / (trial.setup.cpr * trial.setup.period), 0.20 * abs(rpm))
     checks = [("RPM RMSE", trace_rmse, trace_limit)]
     checks.extend((name, abs(actual - estimate), max(1.0, 0.20 * actual))
                   for name, actual, estimate in zip(Metrics._fields, observed, predicted))
@@ -495,19 +533,23 @@ def one_step_comparison(trial, model, count, arrival, settled, end, free_trace, 
 
 
 def measured_current_replay(trials, *, recorder_dir=None):
-    if recorder_dir is not None:
-        trials = [trial for trial in trials if trial.metrics() is not None
-                  and any(path.exists() for path in recorder_paths(recorder_dir, trial))]
+    use_host = recorder_dir is None and any(trial.host_current_windows is not None for trial in trials)
+    synchronized = recorder_dir is not None or any(trial.recorder is not None for trial in trials)
+    if synchronized:
+        trials = [trial for trial in trials if trial.metrics() is not None and (
+            trial.host_current_windows is not None if use_host else
+            not trial.host_capture and has_recording(trial, recorder_dir)
+        )]
     training, held_out = split_trials(trials)
     targets = [trial for trial in held_out if abs(trial.setup.rpm) == 30 and trial.metrics() is not None]
     if len(training) < 2 or not targets:
         raise ValueError("need at least two training runs and a clean +/-30 RPM holdout")
-    if recorder_dir is not None:
+    if synchronized:
         training = recorded_trials(training, recorder_dir, "training")
         if len(training) < 2:
             raise ValueError("need at least two matched synchronized training recordings")
     model = fit(training)
-    if recorder_dir is not None:
+    if synchronized:
         targets = recorded_trials(targets, recorder_dir, "clean +/-30 RPM holdout")
         if not targets:
             raise ValueError("need a matched synchronized +/-30 RPM holdout for measured-current replay")
@@ -576,15 +618,25 @@ def measured_current_replay(trials, *, recorder_dir=None):
                 report_phase(label, audits)
 
 
-def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None):
+def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None,
+                   host_only=False):
     mode = trials[0].setup.mode if trials else None
     position = mode == "position"
     cohort, coverage = trials, []
-    if position and recorder_dir is not None:
-        cohort = [trial for trial in trials if trial.metrics() is None or (
-            trial.position_initial is not None and any(path.exists() for path in recorder_paths(recorder_dir, trial))
+    synchronized = position and (host_only or recorder_dir is not None or any(
+        trial.recorder is not None and not trial.host_capture for trial in trials))
+    if host_only:
+        if not any(trial.host_current_windows is not None for trial in trials):
+            raise ValueError("No qualifying Position host USB captures. Use Capture reference to record new runs.")
+        cohort = [trial for trial in trials if trial.host_current_windows is not None or (
+            trial.host_capture and trial.metrics() is None
         )]
-        coverage.append(f"Position qualification uses timestamped synchronized captures in {recorder_dir} · "
+        coverage.append(f"Position qualification uses host USB captures · {len(trials) - len(cohort)} other runs excluded")
+    elif synchronized:
+        cohort = [trial for trial in trials if not trial.host_capture and (trial.metrics() is None or (
+            trial.position_initial is not None and has_recording(trial, recorder_dir)
+        ))]
+        coverage.append("Position qualification uses timestamped synchronized captures · "
                         f"{len(trials) - len(cohort)} other clean captures excluded")
     elif position:
         coverage.append("Position replay is diagnostic only. Qualification requires timestamped synchronized captures.")
@@ -603,7 +655,7 @@ def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=No
         raise ValueError("need reference runs at a second gain pair")
     if mode == "velocity" and len({trial.gains for trial in training}) < 2:
         raise ValueError("velocity PSO needs repeated reference runs at two gain pairs for training and holdout")
-    if recorder_dir is not None:
+    if synchronized:
         training = recorded_trials(training, recorder_dir, "training", check_cancel=check_cancel)
         if len(training) < 2:
             raise ValueError("need at least two matched synchronized training recordings")
@@ -612,7 +664,7 @@ def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=No
     model = fit(training)
     passing, failed_setups, failures, errors = defaultdict(list), Counter(), [], []
     rotor_holdouts = {}
-    if position and recorder_dir is not None:
+    if synchronized:
         rotor_holdouts = {trial.path: trial.recorder for trial in recorded_trials(
             [trial for trial in held_out if trial.metrics() is not None], recorder_dir, "rotor holdout",
             check_cancel=check_cancel)}
@@ -643,7 +695,7 @@ def validate_model(trials, *, report=None, check_cancel=None, diagnostics_dir=No
     return model, evidence, failures
 
 
-def current_limit_blocks(trials, baseline):
+def current_limit_blocks(trials, baseline, *, host_only=False):
     groups = defaultdict(list)
     for trial in trials:
         groups[trial.setup].append(trial)
@@ -658,7 +710,8 @@ def current_limit_blocks(trials, baseline):
         latest = max(trial.stopped_at for trial in faults)
         repeats = {trial.started_at for trial in group
                    if trial.gains == baseline and trial.started_at is not None and trial.started_at > latest
-                   and trial.metrics() is not None}
+                   and trial.metrics() is not None
+                   and (not host_only or trial.host_current_windows is not None)}
         if len(repeats) < 2:
             blocked[setup] = f"current-limit fault on {latest.isoformat()} · {len(repeats)}/2 later clean baseline captures"
     return blocked
@@ -683,22 +736,26 @@ class Selection(NamedTuple):
     full: bool
 
 
-def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None):
+def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnostics_dir=None, recorder_dir=None,
+             host_only=False):
     targets = validation_speeds(mode)
     captured = {trial.setup.rpm for trial in trials
-                if trial.metrics() is not None and trial.setup.qualification_allowed}
+                if trial.metrics() is not None and trial.setup.qualification_allowed
+                and (not host_only or trial.host_current_windows is not None)}
     missing = [rpm for rpm in targets if rpm not in captured]
-    blocks = current_limit_blocks(trials, baseline)
+    blocks = current_limit_blocks(trials, baseline, host_only=host_only)
     if report is not None:
         report({"missing": missing, "blocked": [f"{describe_setup(s)} · {why}" for s, why in blocks.items()]})
     else:
         if missing:
-            print("  Complete plateau recordings missing at " + ", ".join(f"{rpm:+g}" for rpm in missing) + " RPM.")
+            kind = "Qualified host USB captures" if host_only else "Complete plateau recordings"
+        print(f"  {kind} missing at " + ", ".join(f"{rpm:+g}" for rpm in missing) + " RPM.")
         for setup, why in blocks.items():
             print(f"  Blocked {describe_setup(setup)} · {why}")
     try:
         model, evidence, failures = validate_model(trials, report=report, check_cancel=check_cancel,
-                                                   diagnostics_dir=diagnostics_dir, recorder_dir=recorder_dir)
+                                                   diagnostics_dir=diagnostics_dir, recorder_dir=recorder_dir,
+                                                   host_only=host_only)
     except ValueError:
         if report is not None:
             report({"unqualified": [rpm for rpm in targets if rpm in captured]})
@@ -709,6 +766,8 @@ def optimize(mode, trials, baseline, *, report=None, check_cancel=None, diagnost
         if setup.rpm not in targets or setup in blocks:
             continue
         comparable = [trial for trial in trials if trial.setup == setup and trial.gains == baseline
+                      and (mode != "position" or not getattr(trial, "recorder_issue", ""))
+                      and (not host_only or trial.host_current_windows is not None)
                       and trial.metrics() is not None]
         if comparable:
             qualified[setup] = repeats, max(comparable, key=recording_order).metrics()
@@ -911,6 +970,8 @@ def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, e
         vel_m0.run(rpm, cfg, pso_capture=True, **kwargs,
                    check_setup=check_velocity_setup if expected_setup is not None else None)
     else:
+        if mode == "position":
+            kwargs["recorder_seconds"] = duration
         control_m0.run(rpm, cfg, capture=True, **kwargs,
                        check_setup=check_setup if expected_setup is not None else None)
     if check_cancel is not None:
@@ -929,20 +990,27 @@ def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, e
             or trial.gains != tuple(draft["edits"].values())
             or trial.metrics() is None):
         raise RuntimeError(f"trial lacks a clean full measurement window: {trial.path}")
+    if mode == "position" and trial.host_current_windows is None:
+        raise RuntimeError(f"{trial.path}: {trial.recorder_issue or 'missing Position host USB recording'}")
+    if mode == "position":
+        print(f"  Host USB capture passed timing and alignment checks ({len(trial.recorder.time)} usable rows).")
     print(f"  IDLE confirmed. {trial.path.name}: {trial.metrics()}")
     return trial
 
 
-def bench(mode, revision, baseline, selection, history, *, capture=None, guard_stage=None, report=None):
+def bench(mode, revision, baseline, selection, history, *, capture=None, guard_stage=None, report=None,
+          host_only=False):
     capture = capture or run_trial
     results = []
     targets = validation_speeds(mode)
     if not selection.full or {setup.rpm for setup in selection.setups} != set(targets):
         raise RuntimeError("bench validation requires a qualified trial setup at every signed target")
-    blocks = current_limit_blocks(history, baseline)
+    blocks = current_limit_blocks(history, baseline, host_only=host_only)
     baselines = {}
     for trial in sorted(history, key=recording_order):
         if (trial.gains == baseline and trial.setup in selection.setups and trial.setup not in blocks
+                and (mode != "position" or not getattr(trial, "recorder_issue", ""))
+                and (not host_only or trial.host_current_windows is not None)
                 and trial.metrics() is not None):
             baselines[trial.setup.rpm] = trial
     for rpm in targets:
@@ -1036,14 +1104,16 @@ def main():
             recorder_dir = args.recorder_dir or position_recorder_dir(mode, logs_dir=args.logs_dir)
             if args.diagnostics_dir is not None:
                 args.diagnostics_dir.mkdir(parents=True, exist_ok=True)
-            selection = optimize(mode, trials, baseline, diagnostics_dir=args.diagnostics_dir, recorder_dir=recorder_dir)
+            host_only = mode == "position" and args.recorder_dir is None
+            selection = optimize(mode, trials, baseline, diagnostics_dir=args.diagnostics_dir,
+                                 recorder_dir=None if host_only else recorder_dir, host_only=host_only)
             candidate = selection.gains
             label = "Offline finalist" if selection.full else "Provisional offline-only pair"
             print(f"{label}: {make_draft(mode, revision, candidate)['edits']}, score {selection.score:.5f}")
             if args.bench:
                 if not selection.full:
                     raise ValueError("Provisional results are offline only. Bench validation and saving require full qualification.")
-                results = bench(mode, revision, baseline, selection, trials)
+                results = bench(mode, revision, baseline, selection, trials, host_only=host_only)
                 for rpm, before, after in results:
                     print(f"  {rpm:+g} RPM  {before} -> {after}")
                 if input(f"Validated {mode} gains {baseline} → {candidate}. Type save to apply: ").strip() == "save":

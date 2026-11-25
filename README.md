@@ -304,10 +304,31 @@ reconstructions differs by more than 6 RPM RMS on at least half the
 holdouts for that signed target and phase. This diagnostic does not qualify
 the model or rank gains. Use `--logs-dir DIR` for archived captures.
 
-#### Import a synchronized M0 recording
+#### Record M0 Position feedback over USB
 
-Position qualification uses native trials with recorded write timing and
-matching synchronized recorder exports. Keep the native CSV intact. Put
+**Capture reference** and **Validate finalist** use the laptop recorder
+with the installed ODrive firmware. ODrive Bench checks the USB timing
+with both axes IDLE before offering motion. During motion, recorder reads
+run only in the gaps after the Position commands and watchdog feed.
+Ordinary Control runs keep their regular telemetry.
+
+The same `logs/m0_position_*.csv` contains `host_recorder` status and
+`host_recorder_sample` rows with each signal's before/after read timestamps
+on the bench clock. The regular `sample` rows drive the plots. Analyze logs
+requires at least 180 usable rows/s, gaps of at most 15 ms, per-row USB
+span at most 2 ms, and agreement with the bench encoder counts. It checks
+the holdouts using early, midpoint, and late current timing with linear
+interpolation and held values.
+
+For the first supervised reference, select M0, PSO tuning, then Position.
+Use +10 RPM and the saved pair. Confirm that the run completes cleanly
+and that the host capture passes timing and alignment before collecting
+repeats. Review prior stalls before revisiting affected targets.
+
+#### Import an archived synchronized M0 recording
+
+Position qualification also accepts matching archived recorder exports
+for native trials with recorded write timing. Keep the native CSV intact. Put
 `<sha256>.csv` and `<sha256>.json` in `logs/position_recorder/`, using the
 lowercase SHA-256 of the native CSV as the basename. Both the CLI and ODrive
 Bench use that folder by default. With `--logs-dir`, offline analysis looks
@@ -332,8 +353,9 @@ recorder counts with a one-count allowance.
 .venv/bin/python -m pso.pso_m0 position --recorder-dir /path/to/exports
 ```
 
-The first command diagnoses matched ±30 RPM holdouts. Without an explicit
-`--recorder-dir`, that diagnostic uses native USB samples. The second fits the
+The first command diagnoses matched ±30 RPM holdouts. The diagnostic uses
+embedded captures when present and falls back to native USB samples if
+there is no synchronized source. The second fits the
 model on matched training exports at two gain pairs. Holdout recorder
 current is used only for the rotor replay. Closed-loop validation predicts
 the response from the native holdout setup, gains, and timing. A clean
@@ -347,9 +369,9 @@ reference applies its gains in memory for that run.
 The current saved pair may be captured even when it is outside the candidate
 search bounds, so the tuner can obtain a comparable baseline. Alternate
 reference pairs and generated finalists must stay within the search bounds.
-Start qualification with two synchronized captures per gain pair and
-direction at +30 and −30 RPM, using the saved pair and `--gains 8.0 0.20`
-at the same admitted period and torque cap. Two passing holdouts per signed
+For laptop qualification, collect two clean host captures per gain pair
+at each signed target. Use the saved pair and `--gains 8.0 0.20` at the
+same admitted period and torque cap. Two passing holdouts per signed
 setup are required. Position bench validation requires coverage at both
 signs of 1, 10, 30, and 100 RPM.
 

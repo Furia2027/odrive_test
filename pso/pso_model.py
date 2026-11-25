@@ -1,7 +1,7 @@
 """Offline M0 trial measurements and a log-fitted rotor model."""
 import csv
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
 from io import StringIO
@@ -20,7 +20,7 @@ from motor.live import effective_mode
 from motor.m0_display import ERROR_KEYS
 from motor.vel_m0 import overspeed, speed_limits, stall
 
-from .recorder import RecorderTrace
+from .recorder import RecorderTrace, read_frames, read_host_recording, validate_recorder
 
 FIRMWARE_PERIOD = 1 / 8000  # ODrive v3, fw-v0.5.1 current-measurement period.
 
@@ -175,6 +175,9 @@ class Trial:
     position_writes: np.ndarray | None = None
     position_current_time: np.ndarray | None = None
     position_feedback: np.ndarray | None = None
+    recorder_issue: str = ""
+    host_current_windows: np.ndarray | None = None
+    host_capture: bool = False
 
     def metrics(self):
         return measure(self.setup.rpm, self.time, self.reference, self.speed) if self.clean else None
@@ -384,7 +387,16 @@ def read_trial(path, mode, cfg):
     started_at = datetime.fromisoformat(start["utc_time"])
     if started_at.tzinfo is None:
         raise ValueError("invalid capture start time")
-    samples = [row for row in rows if row["event"] == "sample"]
+    samples, recorder_rows = [], []
+    unexpected_event = False
+    for row in rows[1:-1] if stop else rows[1:]:
+        if mode == "position" and row["event"] in ("recorder", "recorder_sample",
+                                                         "host_recorder", "host_recorder_sample"):
+            recorder_rows.append(row)
+        elif row["event"] == "sample":
+            samples.append(row)
+        else:
+            unexpected_event = True
     faults = read_faults(samples, stop)
     stopped_at = stop_elapsed = None
     issue = parse_issue
@@ -398,7 +410,7 @@ def read_trial(path, mode, cfg):
         stop_elapsed = float(stop["elapsed_s"])
         if not math.isfinite(stop_elapsed) or stop_elapsed < 0:
             raise ValueError("invalid stop elapsed time")
-        if any(row["event"] != "sample" for row in rows[1:-1]) or any(
+        if unexpected_event or any(
                 row["axis"] != start["axis"] or row["control_mode"] != start["control_mode"]
                 or float(row["target_rpm"]) != rpm for row in (*samples, stop)):
             raise ValueError("inconsistent capture rows")
@@ -436,11 +448,40 @@ def read_trial(path, mode, cfg):
             issue = issue or f"invalid position capture: {exc}"
     clean = (reason == "user_stop" and stop.get("idle_confirmed") == "True"
              and not issue and not faults.any_fault)
-    return Trial(path, setup, gains, time, reference, speed, counts, applied, reason, clean,
+    trial = Trial(path, setup, gains, time, reference, speed, counts, applied, reason, clean,
                  faults.any_fault, torque_set, estimated_rpm, started_at, stopped_at,
                  stop_elapsed, faults, issue, sha256(content).digest(), timing, calibration,
                  board_serial=old["odrive_serial_number"], position_initial=initial, position_writes=writes,
                  position_current_time=current_time, position_feedback=position_feedback)
+    if recorder_rows:
+        head, *frames = recorder_rows
+        event = head["event"]
+        if event == "host_recorder":
+            trial = replace(trial, host_capture=True)
+        try:
+            if (event not in ("recorder", "host_recorder") or any(row["event"] != event + "_sample" for row in frames)
+                    or any(row["axis"] != start["axis"] or row["control_mode"] != start["control_mode"]
+                           or float(row["target_rpm"]) != rpm for row in recorder_rows)):
+                raise ValueError("inconsistent embedded recorder rows")
+            recorder_meta = json.loads(head["config_json"])
+            if recorder_meta.get("error"):
+                raise ValueError(recorder_meta["error"])
+            if event == "host_recorder":
+                window = measurement_window(setup.rpm, time, reference) if trial.clean else None
+                if window is None:
+                    raise ValueError("Host USB capture needs a complete clean Position run")
+                native_times = [float(row["encoder_read_elapsed_s"]) for row in samples]
+                trace, windows = read_host_recording(recorder_meta, frames, trial, native_times, window[2])
+                return replace(trial, recorder=trace, host_current_windows=windows)
+            if recorder_meta.get("missed") is not False:
+                raise ValueError("Position recorder missed device ticks")
+            if type(recorder_meta.get("frame_count")) is not int or recorder_meta["frame_count"] != len(frames):
+                raise ValueError("Position recorder frame count disagrees with the CSV")
+            trace = validate_recorder(recorder_meta, read_frames(frames, tick_key="recorder_tick"), trial)
+            trial = replace(trial, recorder=trace)
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError) as exc:
+            trial = replace(trial, recorder_issue=str(exc))
+    return trial
 
 
 class Lag(NamedTuple):
@@ -526,9 +567,12 @@ def fit(trials):
     mode = trials[0].setup.mode if trials else None
     position_mode = mode == "position"
     for trial in trials:
-        time, angle, torque_nm = trial.time, trial.counts / trial.setup.cpr, trial.applied
+        size = len(trial.time)
+        if trial.host_current_windows is not None:
+            size = np.searchsorted(trial.time, trial.recorder.time[-1], side="right")
+        time, angle, torque_nm = trial.time[:size], trial.counts[:size] / trial.setup.cpr, trial.applied[:size]
         if trial.position_writes is not None:
-            measured_writes.append(np.median(trial.position_writes - time[:, None], axis=0))
+            measured_writes.append(np.median(trial.position_writes[:size] - time[:, None], axis=0))
         elif trial.position_timing is not None:
             write_delays.append(float(np.median(trial.position_timing[1])))
         if trial.recorder is not None:
@@ -699,7 +743,7 @@ def interval_speed_changes(trial, model, samples, count):
 
 def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None, references=None, trace=None,
              position_timing=None, telemetry=None, measured_torque=None, initial_velocity_rps=0.0,
-             position_initial=None, position_writes=None):
+             position_initial=None, position_writes=None, hold_measured_torque=False):
     """Run the closed loop, or replay only the plant using recorded torque samples."""
     rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, guard, bandwidth, velocity_setup = setup
     target, direction = abs(rpm) / 60, math.copysign(1, rpm)
@@ -752,7 +796,8 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
             limited_decay = 0.99 ** (step / FIRMWARE_PERIOD)
         if measured_torque is not None:
             start = origin + firmware_tick * step if firmware_pll else time
-            applied_steps = reconstruct_torque(*measured_torque, start + (np.arange(substeps) + 0.5) * step)
+            applied_steps = reconstruct_torque(*measured_torque, start + (np.arange(substeps) + 0.5) * step,
+                                               hold=hold_measured_torque)
         for i in range(substeps):
             step_start = origin + firmware_tick * step if firmware_pll else time + i * step
             if measured_torque is not None:

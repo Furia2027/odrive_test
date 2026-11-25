@@ -283,6 +283,106 @@ class PsoTest(unittest.TestCase):
                     self.assertFalse(trial.clean)
                     self.assertIn("invalid position capture timestamps", trial.waveform_issue)
 
+    def test_embedded_position_samples_reach_qualification_and_stay_out_of_plots(self):
+        from ui.telemetry import TrialLog
+
+        cfg = motor_core.load_config()
+        setup = setup_for(cfg, 30, 0.025, 0.08)
+        settings = dict(control_period_s=setup.period, torque_limit_nm=setup.cap,
+                        ramp_rpm_per_s=setup.ramp * 60, firmware_limit_rpm=setup.ceiling * 60,
+                        firmware_overspeed_rpm=setup.trip * 60, vel_integrator_gain=0,
+                        max_lead_turns=control_m0.LEAD_TURNS, following_limit_turns=control_m0.FOLLOWING_LIMIT_TURNS,
+                        no_progress_s=control_m0.NO_PROGRESS_S, input_mode="PASSTHROUGH",
+                        position_gain=8, vel_gain=0.2, torque_constant_nm_per_a=0.06)
+        errors = dict.fromkeys(m0_display.ERROR_KEYS, 0)
+        header = dict(utc_time="2026-11-24T01:00:00+00:00", axis=0, target_rpm=30, control_mode="POSITION")
+        start = dict(header, event="start", config_json=json.dumps({"config": cfg, "trial": settings}))
+        stop = dict(header, event="stop", elapsed_s=7.6, stop_reason="user_stop", idle_confirmed=True,
+                    post_stop_faults_json=json.dumps({"m0": errors, "m1": errors}))
+        samples = []
+        for i in range(1, 301):
+            t = i / 40
+            row = dict(header, **errors, event="sample", elapsed_s=t, setpoint_rpm=30, encoder_count_rpm=30,
+                       encoder_shadow_count=i * 25, firmware_torque_setpoint_nm=0.03, iq_setpoint_a=0.5,
+                       iq_measured_a=0.25, loop_interval_s=0.025, read_span_s=0.004,
+                       iq_measured_elapsed_s=t + 0.001)
+            row.update(zip(control_m0.POSITION_WRITE_FIELDS, (t + 0.002, t + 0.003, t + 0.003, t + 0.005)))
+            samples.append(row)
+        samples[0].update(zip(control_m0.POSITION_INITIAL_FIELDS, (0, 0, 0, 0, 0)))
+        frames = [dict(header, event="recorder_sample", recorder_tick=500 + i * 40,
+                       encoder_shadow_count=i * 5, iq_setpoint_a=0.5, iq_measured_a=0.25)
+                  for i in range(1521)]
+        metadata = dict(axis=0, board_serial=cfg["odrive_serial_number"], encoder_cpr=setup.cpr,
+                        tick_hz=8000, tick_stride=40, overflow=False, missed=False, frame_count=len(frames),
+                        clock_anchors=[dict(tick=500, elapsed_s=0), dict(tick=61300, elapsed_s=7.6)])
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "m0_position_test.csv"
+            for edits, reason in (({}, ""), ({"overflow": True}, "overflow"),
+                                  ({"missed": True}, "missed device ticks"),
+                                  ({"error": "USB disconnected"}, "USB disconnected")):
+                with self.subTest(edits=edits):
+                    head = dict(header, event="recorder", config_json=json.dumps({**metadata, **edits}))
+                    rows = [start, *samples, head, *frames, stop]
+                    with path.open("w", newline="") as stream:
+                        writer = csv.DictWriter(stream, fieldnames=dict.fromkeys(k for row in rows for k in row))
+                        writer.writeheader()
+                        writer.writerows(rows)
+                    trial, = pso_m0.load_trials("position", cfg, logs_dir=Path(folder))
+                    self.assertTrue(trial.clean, trial.waveform_issue)
+                    if reason:
+                        self.assertIn(reason, trial.recorder_issue)
+                        self.assertIsNone(trial.recorder)
+                        continue
+                    self.assertIsNotNone(trial.recorder, trial.recorder_issue)
+                    np.testing.assert_allclose(trial.recorder.applied, 0.015)
+                    plot = TrialLog(path)
+                    try:
+                        plot.read(1.0, limit=2000)
+                        self.assertEqual(len(plot.points), len(samples))
+                        self.assertEqual(plot.stop["stop_reason"], "user_stop")
+                    finally:
+                        plot.close()
+                    cohort = [replace(trial, path=Path(f"{pair}-{run}.csv"), gains=(pair, 0.2))
+                              for pair in (8, 10) for run in (1, 2)]
+                    with (patch.object(pso_m0, "fit", return_value=object()) as fit,
+                          patch.object(pso_m0, "replay", return_value=(True, "matched")) as replay):
+                        _, evidence, failures = pso_m0.validate_model(cohort)
+                    self.assertIn(setup, evidence)
+                    self.assertEqual(failures, [])
+                    self.assertTrue(all(item.recorder is not None for item in fit.call_args.args[0]))
+                    self.assertTrue(all(call.kwargs["rotor_recording"] is not None for call in replay.call_args_list))
+
+            samples[0]["initial_elapsed_s"] = 0.002
+            for row in samples:
+                row["encoder_read_elapsed_s"] = row["elapsed_s"] - 0.0005
+            host = []
+            for i in range(1521):
+                t = i * 5_000_000
+                host.append(dict(header, event="host_recorder_sample", slot=i, scheduled_host_elapsed_ns=t,
+                                 encoder_shadow_count=i * 5, iq_setpoint_a=0.5, iq_measured_a=0.25,
+                                 encoder_host_before_ns=t, encoder_host_after_ns=t + 300_000,
+                                 iq_setpoint_host_before_ns=t + 300_000, iq_setpoint_host_after_ns=t + 650_000,
+                                 iq_measured_host_before_ns=t + 700_000, iq_measured_host_after_ns=t + 1_000_000))
+            status = dict(header, event="host_recorder",
+                          config_json=json.dumps(dict(frame_count=len(host), skipped=0, source="host_usb")))
+            rows = [start, *samples, status, *host, stop]
+            with path.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=dict.fromkeys(k for row in rows for k in row))
+                writer.writeheader()
+                writer.writerows(rows)
+            trial, = pso_m0.load_trials("position", cfg, logs_dir=Path(folder))
+            self.assertTrue(trial.host_capture)
+            self.assertIsNotNone(trial.host_current_windows, trial.recorder_issue)
+            cohort = [replace(trial, path=Path(f"{pair}-{run}.csv"), gains=(pair, 0.2))
+                      for pair in (8, 10) for run in (1, 2)]
+            with (patch.object(pso_m0, "fit", return_value=object()) as fit,
+                  patch.object(pso_m0, "replay", return_value=(True, "matched")) as replay):
+                _, evidence, failures = pso_m0.validate_model(cohort, host_only=True)
+            self.assertIn(setup, evidence)
+            self.assertEqual(failures, [])
+            self.assertTrue(all(item.host_current_windows is not None for item in fit.call_args.args[0]))
+            self.assertEqual(replay.call_count, 2)
+
     def test_split_preserves_repeated_holdouts_across_exact_setups_and_gain_pairs(self):
         setup = setup_for(motor_core.load_config(), -500, 0.025, 1.0)
         pair = (0.03, 0.03)
@@ -310,7 +410,8 @@ class PsoTest(unittest.TestCase):
             with self.subTest(stop_at=stop_at):
                 clock, stopped = 0, False
                 trial = SimpleNamespace(path=Path("trial.csv"), setup=SimpleNamespace(rpm=-30),
-                                        gains=(8.0, 0.15), metrics=lambda: Metrics(8, 8, 3, 1))
+                                        gains=(8.0, 0.15), metrics=lambda: Metrics(8, 8, 3, 1),
+                                        recorder=SimpleNamespace(time=[0, 1]), host_current_windows=Mock())
 
                 def check_stop():
                     if stopped:
@@ -1049,7 +1150,7 @@ class PsoTest(unittest.TestCase):
                 with self.assertRaisesRegex(KeyboardInterrupt, "Validated gains discarded"):
                     worker.perform_pso("pso_validate", None, operator,
                                        {"mode": "position", "revision": revision, "candidate": selection.gains})
-        self.assertEqual([call.kwargs["recorder_dir"] for call in optimize.call_args_list], [exports] * 3)
+        self.assertEqual([call.kwargs["host_only"] for call in optimize.call_args_list], [True] * 3)
 
     def test_measured_current_replay_compares_only_shared_samples_after_an_early_stop(self):
         setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)

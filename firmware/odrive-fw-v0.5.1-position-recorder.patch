@@ -1,0 +1,218 @@
+diff --git a/Firmware/MotorControl/axis.cpp b/Firmware/MotorControl/axis.cpp
+index 3385d42..d716d27 100644
+--- a/Firmware/MotorControl/axis.cpp
++++ b/Firmware/MotorControl/axis.cpp
+@@ -104,7 +104,18 @@ void Axis::start_thread() {
+ 
+ // @brief Unblocks the control loop thread.
+ // This is called from the current sense interrupt handler.
++volatile uint32_t position_recorder_tick = 0;
++
++void record_position_feedback(uint32_t tick, int32_t count, float requested, float measured) {
++    const auto key = cpu_enter_critical();
++    if (tick == position_recorder_tick)
++        odrv.position_recorder_.buffer.sample(tick, count, requested, measured);
++    cpu_exit_critical(key);
++}
++
+ void Axis::signal_current_meas() {
++    if (axis_num_ == 0)
++        ++position_recorder_tick;
+     if (thread_id_valid_)
+         osSignalSet(thread_id_, M_SIGNAL_PH_CURRENT_MEAS);
+ }
+diff --git a/Firmware/MotorControl/axis.hpp b/Firmware/MotorControl/axis.hpp
+index 446958d..ecfabb9 100644
+--- a/Firmware/MotorControl/axis.hpp
++++ b/Firmware/MotorControl/axis.hpp
+@@ -143,6 +143,7 @@ public:
+     template<typename T>
+     void run_control_loop(const T& update_handler) {
+         while (requested_state_ == AXIS_STATE_UNDEFINED) {
++            const uint32_t recorder_tick = axis_num_ == 0 ? position_recorder_tick : 0;
+             // look for errors at axis level and also all subcomponents
+             bool checks_ok = do_checks();
+             // Update all estimators
+@@ -162,6 +163,11 @@ public:
+             // Run main loop function, defer quitting for after wait
+             // TODO: change arming logic to arm after waiting
+             bool main_continue = update_handler();
++            if (axis_num_ == 0) {
++                const auto& current = motor_.current_control_;
++                record_position_feedback(recorder_tick, encoder_.shadow_count_,
++                                         current.Iq_setpoint, current.Iq_measured);
++            }
+ 
+             // Check we meet deadlines after queueing
+             ++loop_counter_;
+diff --git a/Firmware/MotorControl/motor.cpp b/Firmware/MotorControl/motor.cpp
+index f22c46c..75c7e28 100644
+--- a/Firmware/MotorControl/motor.cpp
++++ b/Firmware/MotorControl/motor.cpp
+@@ -38,6 +38,11 @@ bool Motor::arm() {
+     axis_->controller_.reset();
+     reset_current_control();
+ 
++    // Keep the recorder's idle pre-roll across the sample consumed by arming.
++    if (axis_->axis_num_ == 0)
++        record_position_feedback(position_recorder_tick, axis_->encoder_.shadow_count_,
++                                 current_control_.Iq_setpoint, current_control_.Iq_measured);
++
+     // Wait until the interrupt handler triggers twice. This gives
+     // the control loop the correct time quota to set up modulation timings.
+     if (!axis_->wait_for_current_meas())
+@@ -408,31 +413,6 @@ bool Motor::FOC_current(float Id_des, float Iq_des, float I_phase, float pwm_pha
+         return false; // error set inside enqueue_modulation_timings
+     log_timing(TIMING_LOG_FOC_CURRENT);
+ 
+-    if (axis_->axis_num_ == 0) {
+-
+-        // Edit these to suit your capture needs
+-        float trigger_data = ictrl.v_current_control_integral_d;
+-        float trigger_threshold = 0.5f;
+-        float sample_data = Ialpha;
+-
+-        static bool ready = false;
+-        static bool capturing = false;
+-        if (trigger_data < trigger_threshold) {
+-            ready = true;
+-        }
+-        if (ready && trigger_data >= trigger_threshold) {
+-            capturing = true;
+-            ready = false;
+-        }
+-        if (capturing) {
+-            oscilloscope[oscilloscope_pos] = sample_data;
+-            if (++oscilloscope_pos >= OSCILLOSCOPE_SIZE) {
+-                oscilloscope_pos = 0;
+-                capturing = false;
+-            }
+-        }
+-    }
+-
+     return true;
+ }
+ 
+diff --git a/Firmware/MotorControl/odrive_main.h b/Firmware/MotorControl/odrive_main.h
+index 392b9c7..80c6799 100644
+--- a/Firmware/MotorControl/odrive_main.h
++++ b/Firmware/MotorControl/odrive_main.h
+@@ -161,11 +161,6 @@ constexpr size_t AXIS_COUNT = 2;
+ extern std::array<Axis*, AXIS_COUNT> axes;
+ extern ODriveCAN *odCAN;
+ 
+-// if you use the oscilloscope feature you can bump up this value
+-#define OSCILLOSCOPE_SIZE 4096
+-extern float oscilloscope[OSCILLOSCOPE_SIZE];
+-extern size_t oscilloscope_pos;
+-
+ // TODO: move
+ // this is technically not thread-safe but practically it might be
+ #define DEFINE_ENUM_FLAG_OPERATORS(ENUMTYPE) \
+@@ -209,6 +204,10 @@ enum TimingLog_t {
+ #include <thermistor.hpp>
+ #include <trapTraj.hpp>
+ #include <endstop.hpp>
++#include "position_recorder.hpp"
++extern volatile uint32_t position_recorder_tick;
++void record_position_feedback(uint32_t tick, int32_t count, float requested, float measured);
++
+ #include <axis.hpp>
+ #include <communication/communication.h>
+ 
+@@ -229,10 +228,6 @@ public:
+     void reboot() override { NVIC_SystemReset(); }
+     void enter_dfu_mode() override;
+ 
+-    float get_oscilloscope_val(uint32_t index) override {
+-        return oscilloscope[index];
+-    }
+-
+     float get_adc_voltage(uint32_t gpio) override {
+         return ::get_adc_voltage(get_gpio_port_by_pin(gpio), get_gpio_pin_by_pin(gpio));
+     }
+@@ -242,6 +237,40 @@ public:
+         return cnt += delta;
+     }
+ 
++    class PositionRecorder : public PositionRecorderIntf {
++    public:
++        static_assert(current_meas_hz >= 200 && current_meas_hz % 200 == 0,
++                      "Position recorder requires an integer 200 Hz stride");
++        const uint32_t protocol_version_ = 1;
++        const uint32_t tick_hz_ = current_meas_hz;
++        const uint32_t tick_stride_ = current_meas_hz / 200;
++        const uint32_t capacity_ = PositionRecorderBuffer::capacity;
++        PositionRecorderBuffer buffer;
++
++        uint32_t arm() override {
++            const auto key = cpu_enter_critical();
++            const auto tick = position_recorder_tick;
++            buffer.arm(tick, tick_stride_);
++            cpu_exit_critical(key);
++            return tick;
++        }
++
++        uint32_t freeze() override {
++            const auto key = cpu_enter_critical();
++            const auto tick = position_recorder_tick;
++            buffer.freeze();
++            cpu_exit_critical(key);
++            return tick;
++        }
++
++        uint32_t word(uint32_t index) override {
++            const auto key = cpu_enter_critical();
++            const auto value = buffer.word(index);
++            cpu_exit_critical(key);
++            return value;
++        }
++    } position_recorder_;
++
+     Axis& get_axis(int num) { return *axes[num]; }
+     ODriveCAN& get_can() { return *odCAN; }
+ 
+diff --git a/Firmware/communication/communication.cpp b/Firmware/communication/communication.cpp
+index c9eaa58..5dab117 100644
+--- a/Firmware/communication/communication.cpp
++++ b/Firmware/communication/communication.cpp
+@@ -52,8 +52,6 @@ void init_communication(void) {
+         osDelay(1);
+ }
+ 
+-float oscilloscope[OSCILLOSCOPE_SIZE] = {0};
+-size_t oscilloscope_pos = 0;
+ 
+ // Thread to handle deffered processing of USB interrupt, and
+ // read commands out of the UART DMA circular buffer
+diff --git a/Firmware/odrive-interface.yaml b/Firmware/odrive-interface.yaml
+index 2c9060e..d4defef 100644
+--- a/Firmware/odrive-interface.yaml
++++ b/Firmware/odrive-interface.yaml
+@@ -186,11 +186,25 @@ interfaces:
+       axis0: {type: Axis, c_name: get_axis(0)}
+       axis1: {type: Axis, c_name: get_axis(1)}
+       can: {type: Can, c_name: get_can()}
++      position_recorder:
++        c_is_class: True
++        attributes:
++          protocol_version: readonly uint32
++          tick_hz: readonly uint32
++          tick_stride: readonly uint32
++          capacity: readonly uint32
++          length: {type: readonly uint32, c_getter: 'buffer.length'}
++          first_tick: {type: readonly uint32, c_getter: 'buffer.first_tick'}
++          overflow: {type: readonly bool, c_getter: 'buffer.overflow'}
++          missed: {type: readonly bool, c_getter: 'buffer.missed'}
++        functions:
++          arm: {out: {tick: uint32}}
++          freeze: {out: {tick: uint32}}
++          word: {in: {index: uint32}, out: {value: uint32}}
+       test_property: uint32
+         
+     functions:
+       test_function: {in: {delta: int32}, out: {cnt: int32}}
+-      get_oscilloscope_val: {in: {index: uint32}, out: {val: float32}}
+       get_adc_voltage: {in: {gpio: uint32}, out: {voltage: float32}}
+       save_configuration:
+       erase_configuration:

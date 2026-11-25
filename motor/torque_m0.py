@@ -50,6 +50,7 @@ class TorqueLog:
         self.done = Event()
         self.failure = None
         self.stop_reported = False
+        self.recorder_capture = None
         with ExitStack() as files:
             self.table = TelemetryTable(
                 mode, columns, cfg=cfg, target_rpm=rpm, metadata=metadata, notify=notify, show_readings=show_readings,
@@ -107,6 +108,9 @@ class TorqueLog:
                 reason, detail, elapsed, idle, errors = self.result
                 if self.failure is not None and reason == "user_stop":
                     reason, detail = "logging_failure", f"Torque log write failed: {self.failure}"
+                if self.recorder_capture is not None:
+                    self.table.write_host_recorder(*self.recorder_capture, stop_elapsed=elapsed,
+                                                   stop_time=self.stop_time)
                 self.table.finish(reason, detail, elapsed, idle, errors,
                                   extra=self.stop_fields, utc_time=self.stop_time)
                 self.stop_reported = True
@@ -145,6 +149,7 @@ class Feedback(NamedTuple):
     brake_saturated: bool
     position: float | None = None
     iq_measured_at: float | None = None
+    encoder_at: float | None = None
 
 
 def read_feedback(dev, axis, *, expected_state, include_position=False):
@@ -160,7 +165,9 @@ def read_feedback(dev, axis, *, expected_state, include_position=False):
     if expected_state == AXIS_STATE_IDLE and dev.axis1.current_state != AXIS_STATE_IDLE:
         raise RuntimeError("Both axes must remain IDLE during USB timing admission")
     estimate = axis.encoder.vel_estimate
+    count_started = time.monotonic() if include_position else None
     count = axis.encoder.shadow_count
+    encoder_at = (count_started + time.monotonic()) / 2 if include_position else None
     position = axis.encoder.pos_estimate if include_position else None
     sampled_at = time.monotonic()
     current = axis.motor.current_control
@@ -178,7 +185,7 @@ def read_feedback(dev, axis, *, expected_state, include_position=False):
         raise RuntimeError("Brake resistor no longer armed")
     return Feedback(errors, estimate, count, sampled_at, time.monotonic() - read_started,
                     bus, available_current, iq_set, iq_measured, id_measured, id_set,
-                    ibus, brake_armed, brake_saturated, position, iq_at)
+                    ibus, brake_armed, brake_saturated, position, iq_at, encoder_at)
 
 
 def admit_control_period(dev, axis, *, reader=None):
@@ -275,7 +282,7 @@ def pi_step(error, dt, integral, kp, ki, limit, *, hold_integral=False,
 
 
 @contextmanager
-def motion_session(dev, axis, cfg, logger, changes):
+def motion_session(dev, axis, cfg, logger, changes, *, recorder=None):
     session = SimpleNamespace(started=time.monotonic())
     original = []
     reason, detail, stop_errors = "fault", "", None
@@ -336,6 +343,8 @@ def motion_session(dev, axis, cfg, logger, changes):
             active_error = sys.exception()
             extra = {"post_stop_faults_json": json.dumps(stop_fields)} if stop_fields else {}
             try:
+                if recorder is not None:
+                    logger.recorder_capture = recorder.finish()
                 masks = stop_errors if stop_errors is not None else (None,) * len(ERROR_KEYS)
                 logger.finish(reason, detail, elapsed, idle, masks, extra=extra, utc_time=stopped_utc)
             except DiagnosticStop as exc:
