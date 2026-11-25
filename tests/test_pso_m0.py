@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from motor import control_m0, m0_display, motor_core, tuning, vel_m0
+from odrive.enums import ENCODER_MODE_INCREMENTAL, ENCODER_MODE_SPI_ABS_AMS
 from odrive.enums import MOTOR_ERROR_CURRENT_LIMIT_VIOLATION as CURRENT_LIMIT
 from pso import pso_m0
 from pso.pso_m0 import Selection, apply_result, bench, compare, swarm
@@ -35,6 +36,40 @@ def example(setup, gains, metrics=Metrics(10, 10, 3, 1), *, number=0, faults=Non
 
 
 class PsoTest(unittest.TestCase):
+    def test_spi_profile_scales_all_pso_modes_and_checks_capture_identity(self):
+        incremental = motor_core.load_config()
+        spi = {**incremental, "pso_encoder": "as5047p_spi"}
+        settings = {"input_mode": "VEL_RAMP", "torque_cap_nm": 1.0, "motor_direction": -1,
+                    "inertia": 0.0, "torque_constant_nm_per_a": 0.06}
+        self.assertEqual(velocity_setup(spi, 30, settings).cpr, 16384)
+        for rpm in (10, 200):
+            self.assertEqual(setup_for(spi, rpm, 0.025, 0.08).cpr, 16384)
+
+        samples = [{"elapsed_s": str(t), "setpoint_rpm": "30", "encoder_count_rpm": "30",
+                    "encoder_shadow_count": str(count), "firmware_torque_setpoint_nm": "0.03",
+                    "iq_setpoint_a": "0.5", "iq_measured_a": "0.25"} for t, count in ((0.025, 16200), (0.05, 16405))]
+        time, _, _, counts, *_ = read_waveform(samples, 0.025, 0.06)
+        np.testing.assert_allclose(np.diff(counts) * 60 / (16384 * np.diff(time)), 30, atol=0.05)
+
+        header = dict(event="start", axis=0, control_mode="POSITION", target_rpm=10)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "m0_position_test.csv"
+            for log_cfg, meta in (
+                (incremental, {}),
+                (spi, {}),
+                (spi, {"encoder_mode": ENCODER_MODE_INCREMENTAL, "encoder_cpr": 16384}),
+                (spi, {"encoder_mode": ENCODER_MODE_SPI_ABS_AMS, "encoder_cpr": 2000}),
+                (spi, {"encoder_mode": ENCODER_MODE_SPI_ABS_AMS}),
+            ):
+                with self.subTest(meta=meta):
+                    header["config_json"] = json.dumps({"config": log_cfg, "trial": meta})
+                    with path.open("w", newline="") as stream:
+                        writer = csv.DictWriter(stream, fieldnames=header)
+                        writer.writeheader()
+                        writer.writerow(header)
+                    with self.assertRaisesRegex(ValueError, "encoder"):
+                        read_trial(path, "position", spi)
+
     def test_velocity_reference_capture_uses_the_firmware_runner(self):
         cfg = motor_core.load_config()
         snapshot = tuning.snapshot(0, "velocity")
@@ -382,6 +417,25 @@ class PsoTest(unittest.TestCase):
             self.assertEqual(failures, [])
             self.assertTrue(all(item.host_current_windows is not None for item in fit.call_args.args[0]))
             self.assertEqual(replay.call_count, 2)
+
+            spi = {**cfg, "pso_encoder": "as5047p_spi"}
+            spi_settings = {**settings, "encoder_mode": ENCODER_MODE_SPI_ABS_AMS, "encoder_cpr": 16384}
+            start["config_json"] = json.dumps({"config": spi, "trial": spi_settings})
+            for sample in samples:
+                sample["encoder_shadow_count"] = round(sample["encoder_read_elapsed_s"] * 8192)
+            for frame in host:
+                midpoint_s = (frame["encoder_host_before_ns"] + 150_000) / 1e9
+                frame["encoder_shadow_count"] = round(midpoint_s * 8192)
+            with path.open("w", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=dict.fromkeys(k for row in rows for k in row))
+                writer.writeheader()
+                writer.writerows(rows)
+            spi_trial = read_trial(path, "position", spi)
+            self.assertTrue(spi_trial.clean, spi_trial.waveform_issue)
+            self.assertEqual(spi_trial.setup, setup._replace(cpr=16384))
+            self.assertIsNotNone(spi_trial.host_current_windows, spi_trial.recorder_issue)
+            with self.assertRaisesRegex(ValueError, "encoder profile"):
+                read_trial(path, "position", cfg)
 
     def test_split_preserves_repeated_holdouts_across_exact_setups_and_gain_pairs(self):
         setup = setup_for(motor_core.load_config(), -500, 0.025, 1.0)

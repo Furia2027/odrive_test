@@ -358,7 +358,7 @@ def motion_session(dev, axis, cfg, logger, changes, *, recorder=None):
 
 @exclusive_motion()
 def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, live=None, notify=None,
-        show_readings=None, check_setup=None):
+        show_readings=None, check_setup=None, pso_capture=False):
     settings = validate_trial(rpm, cfg)
     requested_limit, kp, ki = (settings[key] for key in ("torque_limit_nm", "kp", "ki"))
     limiter_gain = settings["firmware_limiter_gain"]
@@ -370,7 +370,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
     v = {**cfg["velocity"], "vel_limit_tolerance": overspeed_ratio}
     s, h = cfg["safety"], cfg["hardware"]
     dev = dev if dev is not None else find_odrive(cfg)
-    axis = preflight(dev, cfg)
+    axis = preflight(dev, cfg, pso_capture=pso_capture)
     check_faults(fault_codes(dev.axis1, sensorless=True), "ODrive M1 reported a fault")
     period = admit_control_period(dev, axis)
     watchdog = min(s["watchdog_timeout"], 0.15)
@@ -392,7 +392,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
         f"TORQUE M0 | target {initial_rpm:+g} RPM | requested {requested_limit:g} N·m | "
         f"trial torque cap {torque_cap:.3g} N·m | estimated available at target {torque_at_target:.3g} N·m | "
         f"firmware overspeed trip {firmware_trip_rpm:g} RPM | {1 / period:g} Hz{live_prompt}")
-    axis = preflight(dev, cfg)
+    axis = preflight(dev, cfg, pso_capture=pso_capture)
     controller, motor, encoder = axis.controller, axis.motor, axis.encoder
     cpr = encoder.config.cpr
     current = motor.current_control
@@ -426,6 +426,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
         ("integration_held", "I held", ""),
     ) + tuple((key, "", "") for key in (*DIAGNOSTIC_COLUMNS, "post_stop_faults_json"))
     metadata = {
+        "encoder_mode": encoder.config.mode, "encoder_cpr": cpr,
         "torque_limit_nm": requested_limit, "firmware_torque_limit_nm": torque_cap,
         "drive_torque_at_target_nm": torque_at_target, "torque_constant_nm_per_a": torque_constant,
         "input_mode": input_mode_name, "torque_ramp_rate_nm_per_s": torque_ramp_rate,

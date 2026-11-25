@@ -3,14 +3,16 @@
 This workspace targets an ODrive v3.6 clone with a firmware 0.5.1-compatible
 interface. The scripts select one axis at a time and require both axes to be
 IDLE before motion. Motion commands in this workspace share a lock. Use a single
-controller for the board while testing.
+controller for the board while testing. Each worktree has its own lock, logs,
+configuration, and saved gains. Use only one worktree to operate the drive.
 
 ## Wiring and first checks
 
 - Power down before connecting motor phases, encoder, or brake resistor.
   Connect each motor and its encoder to the matching axis. Verify the encoder
   supply, signal levels, pinout, and common ground for the board and encoder.
-  Use incremental A/B and leave Z disconnected for this workflow.
+  For incremental A/B, leave Z disconnected. For M0 SPI, follow the AMS
+  wiring and calibration steps below.
 - M0 uses a 24 V supply, a 140 KV motor with seven pole pairs, and a 500 PPR
   quadrature encoder. Set `cpr` to **2,000 counts per mechanical turn** for
   that encoder. With the drive disabled, a one-turn measurement in the
@@ -26,7 +28,9 @@ controller for the board while testing.
 
 ## Commands
 
-From `~/odrive_test`, use the project's existing virtual environment.
+Run from the worktree whose config and logs you want to use. In the `hall`
+worktree, use `/home/furia/odrive_test/.venv/bin/python` in place of
+`.venv/bin/python` if you are sharing the existing virtual environment.
 
 ### Desktop test console
 
@@ -41,9 +45,10 @@ workspace root.
 
 Use **Check drive** to refresh both axes, select an axis, and clear any
 faults. **Calibrate A/B** runs calibration in RAM and requires an existing
-incremental encoder configuration. Use the CLI for encoder-mode changes
-and AS5048A setup. A previously calibrated AS5048A can still be used in
-GUI speed tests when it passes preflight.
+incremental encoder configuration. Use the CLI for encoder-mode changes and
+AMS SPI setup. A calibrated AS5047P or AS5048A can be used in GUI speed tests
+when it passes preflight. Launch the GUI from the `hall` terminal to use its
+config and logs. The installed desktop launcher opens the original checkout.
 
 **Control** is the default. It runs `control_m0.py` on M0 and chooses
 position below 200 RPM in magnitude or torque at 200 RPM and above.
@@ -134,24 +139,35 @@ confirmation before calibration. Both axes must be IDLE. Use `--clear` to
 clear faults while keeping the current calibration. A fault that returns
 after clearing blocks calibration.
 
-### M0 AS5048A absolute SPI encoder
+### M0 AS5047P or AS5048A absolute SPI encoder
 
-With the AS5048A wired to SPI, run the following once with the GPIO connected
-to its CSn pin. This example uses GPIO4.
+Verify the module's supply, 3.3 V signal levels, and pinout before wiring.
+Connect GND, SCK, and MISO to the matching ODrive SPI signals, and wire CSn
+to a free GPIO on the clone. The legacy ODrive guide specifies tying AMS
+MOSI to 3.3 V. Check magnet centering and spacing against the sensor
+datasheet. [ODrive v0.5.1 SPI wiring](https://github.com/odriverobotics/ODrive/blob/fw-v0.5.1/docs/encoders.md#spi-encoders)
+
+Run the shared calibration command using the GPIO wired to CSn.
+This example uses GPIO4.
 
 ```bash
 .venv/bin/python -m motor.calibrate_m0_x --cs-gpio 4
 ```
 
-The script saves the SPI setup and reboots, measures motor resistance and
-inductance, and aligns the encoder. It saves both calibrations and verifies
-them after another reboot with M0 in IDLE. The shaft may turn during calibration.
-ODrive saves the whole board configuration to flash.
+The command applies AMS SPI mode at 16,384 counts per turn and reboots.
+With both axes IDLE, mark the unloaded shaft, turn it slowly by hand through
+one full revolution, then release it and confirm. The command shows the
+absolute angle, unwrapped count, and SPI error rate before and after the turn.
+It requires a count change within 1% of 16,384 in either direction and a
+healthy SPI link before motor resistance, inductance, and encoder offset
+calibration. The shaft can move during those powered steps. After they pass,
+the command saves the calibration and verifies readiness after reboot. ODrive
+saves the whole board configuration to flash.
 
-Use `.venv/bin/python -m motor.calibrate_m0_x --check-config` to see the current mode and readiness or
-`.venv/bin/python -m motor.calibrate_m0_x --clear` to clear M0 faults. Velocity, teleop, position,
-and torque commands use the active encoder. The AS5048A is absolute within
-one revolution.
+Use `.venv/bin/python -m motor.calibrate_m0_x --check-config` for live diagnostics
+or `.venv/bin/python -m motor.calibrate_m0_x --clear` to clear M0 faults. Velocity,
+teleop, position, and torque commands use the active encoder. The SPI angle
+is absolute within one revolution.
 
 To return to A/B feedback, reconnect the quadrature encoder and run
 `.venv/bin/python -m motor.calibrate_m0`. It saves the mode change, reboots, and then calibrates
@@ -221,6 +237,16 @@ Velocity tuning searches the drive's `velocity.vel_gain` and
 `velocity.position_vel_gain`. Torque tuning searches `torque.kp` and
 `torque.ki`. The tuner fits compatible, completed trials in `logs/` and
 reports held-out model errors and signed speeds that still need evidence.
+
+For AS5047P tuning, add `"pso_encoder": "as5047p_spi"` inside `axes.m0` in
+this worktree's `motor_config.json`. The default is `incremental`.
+`hardware.cpr` remains the A/B resolution. Both the CLI and GUI validate
+the live mode and resolution before arming. SPI analysis requires fresh
+captures recorded with the SPI profile and matching encoder tags.
+After calibration and reboot, start with a supervised +10 RPM Position
+reference. Check the clean stop and USB capture result before collecting
+the other qualification runs.
+
 All three modes reject predicted gain pairs that fail the bench criteria: at least
 10% lower median speed ripple and overshoot, with no material regression in
 the other tracking metrics. Improved ramp or average tracking alone does not

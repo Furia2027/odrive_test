@@ -19,7 +19,7 @@ from odrive.enums import (
 from odrive.utils import dump_errors
 
 from .paths import CONFIG_PATH, MOTION_LOCK
-AS5048A_CPR = 2**14
+AMS_SPI_CPR = 2**14
 FLOAT32_MAX = 3.4028234663852886e38
 # Only the observed board and its exact vendor 0.5.1 interface are authorized.
 UNVERSIONED_SERIAL = "3874385D3335"
@@ -147,6 +147,9 @@ def validate_config(raw, axis_index, *, read_only=False):
     for key in ("hardware_verified", "encoder_present"):
         if type(cfg[key]) is not bool:
             raise ValueError(f"{key} must be true or false")
+    if "pso_encoder" in cfg and (axis_index != 0 or
+            cfg["pso_encoder"] not in ("incremental", "as5047p_spi")):
+        raise ValueError("axes.m0.pso_encoder must be incremental or as5047p_spi")
     if read_only:
         timeout = cfg["runtime"].get("discovery_timeout_s")
         if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
@@ -347,7 +350,7 @@ def verify_configuration(dev, cfg):
             or a.encoder.config.zero_count_on_find_idx
             or a.config.startup_encoder_index_search):
         raise RuntimeError(f"Encoder mode or index settings differ from the expected configuration; {repair}")
-    if a.encoder.config.cpr != (AS5048A_CPR if absolute else h["cpr"]):
+    if a.encoder.config.cpr != (AMS_SPI_CPR if absolute else h["cpr"]):
         raise RuntimeError(f"Encoder CPR differs from the expected value; {repair}")
     if a.motor.config.pole_pairs != h["pole_pairs"]:
         raise RuntimeError(f"Motor pole pairs differ from JSON; {repair}")
@@ -382,9 +385,23 @@ def valid_encoder_calibration(axis):
             and axis.motor.config.direction in (-1, 1))
 
 
-def preflight(dev, cfg):
+def pso_encoder_identity(cfg):
+    if cfg.get("pso_encoder") == "as5047p_spi":
+        return ENCODER_MODE_SPI_ABS_AMS, AMS_SPI_CPR
+    return ENCODER_MODE_INCREMENTAL, cfg["hardware"]["cpr"]
+
+
+def preflight(dev, cfg, *, pso_capture=False):
     a = verify_configuration(dev, cfg)
-    absolute = a.encoder.config.mode == ENCODER_MODE_SPI_ABS_AMS
+    encoder_mode = a.encoder.config.mode
+    if pso_capture:
+        expected = pso_encoder_identity(cfg)
+        actual = (encoder_mode, a.encoder.config.cpr)
+        if actual != expected:
+            profile = cfg.get("pso_encoder", "incremental")
+            raise RuntimeError(f"PSO encoder profile {profile} requires mode {expected[0]} and "
+                               f"{expected[1]} CPR. Drive reports mode {actual[0]} and {actual[1]} CPR.")
+    absolute = encoder_mode == ENCODER_MODE_SPI_ABS_AMS
     if (a.motor.config.pre_calibrated != absolute or a.encoder.config.pre_calibrated != absolute
             or not valid_motor_calibration(a, cfg) or not valid_encoder_calibration(a)):
         script = (".venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio" if absolute
@@ -493,7 +510,7 @@ def configure_for_calibration(dev, cfg, *, spi_cs_gpio=None):
         else:
             e.abs_spi_cs_gpio_pin = spi_cs_gpio
             e.mode = ENCODER_MODE_SPI_ABS_AMS
-            e.cpr = AS5048A_CPR
+            e.cpr = AMS_SPI_CPR
 
     c.load_encoder_axis = cfg["axis_index"]
     a.config.enable_step_dir = False

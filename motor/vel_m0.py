@@ -132,7 +132,7 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         ensure_idle(dev, cfg)
         check_power(dev, cfg)
     else:
-        a = preflight(dev, cfg)
+        a = preflight(dev, cfg, pso_capture=pso_capture)
         target = f"target {initial_rpm:+.1f} RPM"
         if pso_capture:
             setup = pso_capture_settings(a, firmware_options(a, cfg))
@@ -146,7 +146,7 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
             target += live.confirmation(ramp) + f" | firmware trip {limit * v['vel_limit_tolerance']:g} RPM"
         label = "TELEOP VELOCITY" if teleop else mode
         confirm(f"{label} {axis_name(cfg)} | {target}")
-        a = preflight(dev, cfg)
+        a = preflight(dev, cfg, pso_capture=pso_capture)
     cpr = h["cpr"] if sensorless else a.encoder.config.cpr
     peak_rpm = abs(rpm)
     c = a.controller.config
@@ -202,6 +202,8 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
             for path, _, name, value, live in options
         },
     }
+    if not sensorless:
+        metadata.update(encoder_mode=a.encoder.config.mode, encoder_cpr=cpr)
     if live is not None:
         columns += TARGET_COLUMNS
         metadata.update(live_ceiling_rpm=live.ceiling,

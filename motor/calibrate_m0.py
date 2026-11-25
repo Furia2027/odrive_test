@@ -16,7 +16,7 @@ from .motor_core import (
     load_config, find_odrive, verify_board, ensure_idle, check_power,
     configure_for_calibration, safe_idle, no_faults, fault_codes, confirm_motion,
     valid_motor_calibration, valid_encoder_calibration, axis_name, select_axis,
-    firmware_options, exclusive_motion, verify_configuration, preflight,
+    firmware_options, exclusive_motion, verify_configuration, preflight, AMS_SPI_CPR,
 )
 
 STARTUP_MOTION = (
@@ -121,11 +121,18 @@ def calibration_values(axis):
     return motor.phase_resistance, motor.phase_inductance, motor.direction, encoder.offset, encoder.offset_float
 
 
+def spi_diagnostics(encoder):
+    angle = encoder.pos_abs * 360 / AMS_SPI_CPR
+    count, rate = encoder.shadow_count, encoder.spi_error_rate
+    print(f"M0 SPI angle {angle:.2f}° | shadow_count {count} | SPI error rate {rate:.3%}", flush=True)
+    return count, rate
+
+
 @exclusive_motion()
 def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None, check_cancel=None):
     absolute = spi_cs_gpio is not None
     if absolute and (cfg["axis_index"] != 0 or not cfg["encoder_present"]):
-        raise ValueError("AS5048A calibration requires an encoder configured on M0")
+        raise ValueError("AMS SPI calibration requires an encoder configured on M0")
     dev = find_odrive(cfg)
     verify_board(dev, cfg)
     axis = select_axis(dev, cfg)
@@ -143,17 +150,20 @@ def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None,
         clear_axis_errors(dev, cfg)
     check_power(dev, cfg)
     if absolute:
-        subject = f"motor and AS5048A calibration (CS on GPIO{spi_cs_gpio})"
+        subject = f"AMS SPI setup (CS on GPIO{spi_cs_gpio})"
         if spi_cs_gpio in (1, 2) and dev.config.enable_uart:
             raise RuntimeError(f"GPIO{spi_cs_gpio} is in use by the ODrive UART")
     else:
         subject = "motor and A/B encoder calibration" if cfg["encoder_present"] else "motor calibration"
-    prompt = f"{axis_name(cfg)} {subject}. The shaft may turn."
+    prompt = f"{axis_name(cfg)} {subject}."
+    if not absolute:
+        prompt += " The shaft may turn."
     if reboot_for_mode:
         if any(getattr(dev.axis1.config, name) for name in STARTUP_MOTION):
             raise RuntimeError("M1 has a startup motion action enabled. Disable it before changing M0's encoder mode.")
         prompt += " This will save the board's current configuration and reboot it."
-    (confirm or confirm_motion)(prompt)
+    confirm = confirm or confirm_motion
+    confirm(prompt)
     if check_cancel is not None:
         check_cancel()
     if not allow_encoder_switch:
@@ -171,6 +181,24 @@ def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None,
                 or (absolute and axis.encoder.config.abs_spi_cs_gpio_pin != spi_cs_gpio)
                 or axis.motor.config.pre_calibrated or axis.encoder.config.pre_calibrated):
             raise RuntimeError("ODrive did not load the new encoder settings after reboot")
+
+    if absolute:
+        start_count, rate = spi_diagnostics(axis.encoder)
+        # Match the communication-fault threshold in upstream ODrive 0.5.1.
+        if not 0 <= rate < 0.005:
+            raise RuntimeError("SPI error rate is too high for calibration")
+        confirm("Both axes are IDLE. Mark the shaft, turn it by hand one full turn, then let go. "
+                "Step clear of the shaft before confirming. The next step can move the motor.")
+        if check_cancel is not None:
+            check_cancel()
+        ensure_idle(dev, cfg)
+        check_power(dev, cfg)
+        end_count, rate = spi_diagnostics(axis.encoder)
+        if not 0 <= rate < 0.005:
+            raise RuntimeError("SPI error rate is too high for calibration")
+        delta = (end_count - start_count + 2**31) % 2**32 - 2**31
+        if not math.isclose(abs(delta), AMS_SPI_CPR, rel_tol=0.01):
+            raise RuntimeError(f"SPI one-turn check measured {delta:+d} counts, expected about ±{AMS_SPI_CPR}")
 
     complete = False
     try:
@@ -215,10 +243,10 @@ def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None,
         if (axis.encoder.config.mode != ENCODER_MODE_SPI_ABS_AMS
                 or axis.encoder.config.abs_spi_cs_gpio_pin != spi_cs_gpio
                 or calibration_values(axis) != expected):
-            raise RuntimeError("ODrive did not load the saved AS5048A calibration after reboot")
+            raise RuntimeError("ODrive did not load the saved AMS SPI calibration after reboot")
         wait_for_settling(axis, cfg)
         preflight(dev, cfg)
-        print("M0 AS5048A and motor calibration saved and verified after reboot. M0 is IDLE.")
+        print("M0 AMS SPI and motor calibration saved and verified after reboot. M0 is IDLE.")
     else:
         print(f"{axis_name(cfg)} calibrated in RAM and IDLE. "
               f"Run .venv/bin/python -m motor.vel_m0 --axis {cfg['axis_index']} before the next ODrive boot.")
@@ -238,13 +266,13 @@ def clear_errors(cfg):
 
 
 def main(*, absolute=False):
-    description = ("Calibrate M0 with an AS5048A SPI encoder and save the calibration to flash."
+    description = ("Calibrate M0 with an AS5047P or AS5048A SPI encoder and save to flash."
                    if absolute else __doc__)
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--axis", type=int, choices=(0,) if absolute else (0, 1), default=0)
     if absolute:
         parser.add_argument("--cs-gpio", type=int, choices=range(1, 9),
-                            help="GPIO wired to AS5048A CSn (required for calibration)")
+                            help="GPIO wired to the encoder's CSn (required for calibration)")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check-config", action="store_true",
                         help="Read firmware property availability without changing settings or moving")
@@ -254,7 +282,7 @@ def main(*, absolute=False):
                         help="Clear faults and calibrate the selected axis (default)")
     args = parser.parse_args()
     if absolute and not (args.check_config or args.clear) and args.cs_gpio is None:
-        parser.error("calibration requires --cs-gpio with the GPIO wired to AS5048A CSn")
+        parser.error("calibration requires --cs-gpio with the GPIO wired to the encoder's CSn")
     cfg = load_config(args.axis, read_only=args.check_config or args.clear)
     if args.check_config:
         dev = find_odrive(cfg)
@@ -263,6 +291,8 @@ def main(*, absolute=False):
         if absolute:
             e = axis.encoder.config
             print(f"M0 encoder mode {e.mode} | CPR {e.cpr} | CS GPIO{e.abs_spi_cs_gpio_pin}")
+            if e.mode == ENCODER_MODE_SPI_ABS_AMS:
+                spi_diagnostics(axis.encoder)
             print(f"Pre-calibrated motor: {axis.motor.config.pre_calibrated} | encoder: {e.pre_calibrated}")
             print(f"Motor calibrated: {axis.motor.is_calibrated} | encoder ready: {axis.encoder.is_ready}")
         firmware_options(axis, cfg, report=True)

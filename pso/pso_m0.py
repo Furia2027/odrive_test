@@ -972,7 +972,7 @@ def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, e
     else:
         if mode == "position":
             kwargs["recorder_seconds"] = duration
-        control_m0.run(rpm, cfg, capture=True, **kwargs,
+        control_m0.run(rpm, cfg, capture=True, pso_capture=True, **kwargs,
                        check_setup=check_setup if expected_setup is not None else None)
     if check_cancel is not None:
         check_cancel()

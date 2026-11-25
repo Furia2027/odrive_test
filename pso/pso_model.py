@@ -18,6 +18,7 @@ from motor import control_m0 as position
 from motor import torque_m0 as torque
 from motor.live import effective_mode
 from motor.m0_display import ERROR_KEYS
+from motor.motor_core import pso_encoder_identity
 from motor.vel_m0 import overspeed, speed_limits, stall
 
 from .recorder import RecorderTrace, read_frames, read_host_recording, validate_recorder
@@ -109,8 +110,9 @@ def velocity_setup(cfg, rpm, meta):
         raise ValueError("invalid velocity calibration or torque cap")
     ceiling, soft, hard = speed_limits(v, abs(rpm), v["max_command_rpm"], sensorless=False)
     ramp = v["fast_vel_ramp_rate"] if abs(rpm) > v["fast_ramp_above_rpm"] else v["vel_ramp_rate"]
+    _, cpr = pso_encoder_identity(cfg)
     return Setup(rpm, v["sample_seconds"], ramp, cap, ceiling / 60, ceiling * v["vel_limit_tolerance"] / 60,
-                 h["cpr"], 0.0, math.inf, None, (soft, hard), h["bandwidth"], VelocitySetup(inertia, kt, direction))
+                 cpr, 0.0, math.inf, None, (soft, hard), h["bandwidth"], VelocitySetup(inertia, kt, direction))
 
 
 def setup_for(cfg, rpm, period, cap):
@@ -124,7 +126,8 @@ def setup_for(cfg, rpm, period, cap):
         ceiling, trip = torque.firmware_limits(rpm, v, tracking, cap, settings["firmware_limiter_gain"])
         if abs(rpm) > v["fast_ramp_above_rpm"]:
             ramp = v["fast_vel_ramp_rate"]
-    return Setup(rpm, period, ramp, cap, ceiling / 60, trip / 60, cfg["hardware"]["cpr"],
+    _, cpr = pso_encoder_identity(cfg)
+    return Setup(rpm, period, ramp, cap, ceiling / 60, trip / 60, cpr,
                  settings["firmware_limiter_gain"], settings["slew_rate_nm_per_s"],
                  cfg["controller"].get("torque_ramp_rate"), encoder_bandwidth=cfg["hardware"]["bandwidth"])
 
@@ -341,6 +344,13 @@ def read_trial(path, mode, cfg):
     old, meta = header["config"], header["trial"]
     if not compatible_config(old, cfg) or "live_ceiling_rpm" in meta:
         raise ValueError("different hardware, protection settings, or live target")
+    profile = cfg.get("pso_encoder", "incremental")
+    if old.get("pso_encoder", "incremental") != profile:
+        raise ValueError("different PSO encoder profile")
+    encoder = meta.get("encoder_mode"), meta.get("encoder_cpr")
+    if profile != "incremental" or "encoder_mode" in meta or "encoder_cpr" in meta:
+        if any(type(value) is not int for value in encoder) or encoder != pso_encoder_identity(cfg):
+            raise ValueError("missing or mismatched encoder mode/CPR; record a fresh reference")
     if mode == "velocity":
         setup = velocity_setup(cfg, rpm, meta)
         if any(old["velocity"].get(key) != cfg["velocity"][key]

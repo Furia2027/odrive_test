@@ -534,9 +534,19 @@ class ODriveTest(unittest.TestCase):
                         axis.encoder.config.offset_float = 0.25
                         axis.motor.config.direction = -1
 
+                dev.axis0.encoder.pos_abs = 85
+                dev.axis0.encoder.spi_error_rate = 0.0
+
+                def confirm(description):
+                    if "one full turn" in description:
+                        self.assertEqual(len(saves), 1)
+                        self.assertEqual(dev.axis0.current_state, AXIS_STATE_IDLE)
+                        self.assertEqual(dev.axis1.current_state, AXIS_STATE_IDLE)
+                        dev.axis0.encoder.shadow_count += 16384
+
                 dev.save_configuration, dev.reboot = save, reboot
                 with patch.object(calibrate_m0, "find_odrive", return_value=dev), \
-                        patch.object(calibrate_m0, "confirm_motion"), \
+                        patch.object(calibrate_m0, "confirm_motion", side_effect=confirm) as prompt, \
                         patch.object(calibrate_m0, "wait_for_settling"), \
                         patch.object(calibrate_m0, "dump_errors"), \
                         patch.object(calibrate_m0.time, "sleep"), \
@@ -547,6 +557,7 @@ class ODriveTest(unittest.TestCase):
                     else:
                         calibrate_m0.calibrate(cfg, spi_cs_gpio=4)
 
+                self.assertEqual(prompt.call_count, 2)
                 self.assertEqual(len(saves), 1 if fail else 2)
                 self.assertFalse(saves[0].motor.config.pre_calibrated)
                 setup = saves[0].encoder.config
@@ -562,6 +573,56 @@ class ODriveTest(unittest.TestCase):
                     self.assertEqual(dev.axis0.encoder.config.offset_float, 0.25)
                 else:
                     self.assertEqual(dev.axis0.motor.config.direction, 0)
+
+    def test_unhealthy_or_stationary_spi_blocks_powered_calibration(self):
+        cfg = core.load_config()
+        for rate, message in ((0.01, "SPI error rate"), (0.0, "one-turn check")):
+            with self.subTest(rate=rate):
+                dev = self.board(cfg)
+                dev.axis0.encoder.pos_abs = 85
+                dev.axis0.encoder.spi_error_rate = rate
+                with (patch.object(calibrate_m0, "find_odrive", return_value=dev),
+                      patch.object(calibrate_m0, "save_and_reboot", return_value=dev) as flash,
+                      patch.object(calibrate_m0, "calibrate_step") as step):
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        calibrate_m0.calibrate(cfg, spi_cs_gpio=4, confirm=Mock())
+                flash.assert_called_once()
+                step.assert_not_called()
+                self.assertEqual(dev.axis0.requests, [])
+                self.assertFalse(dev.axis0.encoder.config.pre_calibrated)
+
+    def test_pso_rejects_wrong_encoder_before_any_runner_arms(self):
+        cfg = {**core.load_config(), "pso_encoder": "as5047p_spi"}
+        dev = self.board(cfg)
+        core.configure_for_calibration(dev, cfg)
+        for runner, rpm in ((control.run, 10), (control.run, 200), (vel.run, 10)):
+            with self.subTest(runner=runner, rpm=rpm):
+                confirm = Mock()
+                with self.assertRaisesRegex(RuntimeError, "PSO encoder.*as5047p_spi"):
+                    runner(rpm, cfg, dev, confirm=confirm, pso_capture=True)
+                confirm.assert_not_called()
+        self.assertEqual(dev.axis0.requests, [])
+
+        core.configure_for_calibration(dev, cfg, spi_cs_gpio=4)
+        dev.axis0.motor.config.pre_calibrated = dev.axis0.encoder.config.pre_calibrated = True
+        self.assertIs(core.preflight(dev, cfg, pso_capture=True), dev.axis0)
+        dev.axis0.encoder.config.cpr = 2000
+        with self.assertRaisesRegex(RuntimeError, "CPR"):
+            core.preflight(dev, cfg, pso_capture=True)
+
+        dev.axis0.encoder.config.cpr = 16384
+        confirm = Mock(side_effect=lambda _: core.configure_for_calibration(dev, cfg))
+        with patch.object(torque, "admit_control_period", return_value=0.025):
+            with self.assertRaisesRegex(RuntimeError, "PSO encoder.*as5047p_spi"):
+                control.run(10, cfg, dev, confirm=confirm, pso_capture=True)
+        confirm.assert_called_once()
+        self.assertEqual(dev.axis0.requests, [])
+
+    def test_invalid_pso_encoder_profile_is_rejected(self):
+        self.raw["axes"]["m0"]["pso_encoder"] = "hall"
+        self.save()
+        with self.assertRaisesRegex(ValueError, "pso_encoder"):
+            core.load_config()
 
     def test_as5048a_clear_cli_delegates_without_requiring_cs(self):
         with patch.object(sys, "argv", ["calibrate_m0_x.py", "--clear-errors"]), \

@@ -61,7 +61,7 @@ POSITION_CAPTURE_COLUMNS = tuple(
 
 @exclusive_motion()
 def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel=None,
-                 live=None, notify=None, show_readings=None, check_setup=None, recorder_seconds=None):
+                 live=None, notify=None, show_readings=None, check_setup=None, recorder_seconds=None, pso_capture=False):
     settings = torque.validate_trial(rpm, cfg)
     if abs(rpm) >= POSITION_BOUNDARY_RPM:
         raise ValueError(f"Position trials require a target below {POSITION_BOUNDARY_RPM:g} RPM")
@@ -72,7 +72,7 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
     velocity_gain = v.get("position_vel_gain", DEFAULT_POSITION_VEL_GAIN)
     h, s = cfg["hardware"], cfg["safety"]
     dev = dev if dev is not None else find_odrive(cfg)
-    axis = preflight(dev, cfg)
+    axis = preflight(dev, cfg, pso_capture=pso_capture)
     check_faults(fault_codes(dev.axis1, sensorless=True), "ODrive M1 reported a fault")
     reader = partial(torque.read_feedback, include_position=True)
     recorder = None
@@ -99,7 +99,7 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
         f"POSITION M0 | target {initial_rpm:+g} RPM | position gain {position_gain:g} s⁻¹ | "
         f"velocity P {velocity_gain:g} | trial torque cap {cap:.3g} N·m | "
         f"firmware overspeed trip {speed_limit * v['vel_limit_tolerance']:g} RPM | {1 / period:g} Hz{live_prompt}{host_prompt}")
-    axis = preflight(dev, cfg)
+    axis = preflight(dev, cfg, pso_capture=pso_capture)
     controller, motor, encoder = axis.controller, axis.motor, axis.encoder
     cpr = encoder.config.cpr
     c, m = controller.config, motor.config
@@ -122,6 +122,7 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
         *((c, key, True) for key in PROTECTIONS),
     )
     metadata = {
+        "encoder_mode": encoder.config.mode, "encoder_cpr": cpr,
         "input_mode": "PASSTHROUGH", "control_period_s": period, "watchdog_timeout_s": watchdog,
         "ramp_rpm_per_s": ramp * 60, "position_gain": position_gain, "vel_gain": velocity_gain,
         "vel_integrator_gain": 0.0, "torque_limit_nm": cap,
@@ -287,11 +288,12 @@ def run_position(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel
 
 
 def run(rpm, cfg, dev=None, *, capture=True, confirm=None, check_cancel=None, live=None, notify=None,
-        show_readings=None, check_setup=None, recorder_seconds=None):
+        show_readings=None, check_setup=None, recorder_seconds=None, pso_capture=False):
     runner = run_position if effective_mode("auto", rpm) == "position" else torque.run
     recorder_options = {"recorder_seconds": recorder_seconds} if recorder_seconds is not None else {}
     return runner(rpm, cfg, dev, capture=capture, confirm=confirm, check_cancel=check_cancel,
-                  live=live, notify=notify, show_readings=show_readings, check_setup=check_setup, **recorder_options)
+                  live=live, notify=notify, show_readings=show_readings, check_setup=check_setup,
+                  pso_capture=pso_capture, **recorder_options)
 
 
 def main():
