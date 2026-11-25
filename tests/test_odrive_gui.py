@@ -27,6 +27,23 @@ from ui import worker
 HEADER = ("event", "elapsed_s", *gui.FIELDS, "stop_reason", "idle_confirmed", "detail")
 
 
+class BenchWorkspaceTest(unittest.TestCase):
+    def test_versions_are_discovered_from_linked_worktrees(self):
+        with TemporaryDirectory() as temp:
+            kenny, hall = Path(temp) / "kenny pso", Path(temp) / "hall"
+            for path in (kenny, hall):
+                (path / "ui").mkdir(parents=True)
+                (path / "ui" / "__main__.py").touch()
+            records = (
+                f"worktree {kenny}\0HEAD abc\0branch refs/heads/kenny-pso\0\0"
+                f"worktree {hall}\0HEAD def\0branch refs/heads/hall\0\0"
+                f"worktree {temp}/missing\0HEAD abc\0branch refs/heads/other\0\0"
+            )
+            with (patch.object(gui, "WORKSPACE", kenny),
+                  patch.object(gui.subprocess, "check_output", return_value=records.encode())):
+                self.assertEqual(gui.bench_versions(), {"kenny-pso": kenny, "hall": hall})
+
+
 class BenchWorkerTest(unittest.TestCase):
     def test_teleop_dispatch_uses_shared_runner(self):
         operator = Mock()
@@ -314,6 +331,26 @@ class BenchDesktopTest(unittest.TestCase):
             longest = max(longest, time.monotonic() - start)
             time.sleep(0.005)
         return longest
+
+    def test_version_switch_honors_idle_and_opens_selected_worktree(self):
+        app = self.app
+        current = app.version
+        target = Path("/tmp/bench version")
+        app.versions["other"] = target
+        app.version_picker.configure(values=tuple(app.versions))
+        with (patch.object(gui.subprocess, "Popen") as launch, patch.object(app, "destroy") as close):
+            for guard, value in (("process", Mock()), ("idle_unconfirmed", True),
+                                 ("status", {"both_idle": False})):
+                with patch.object(app, guard, value):
+                    app.version_picker.set("other")
+                    app.switch_version()
+                    self.assertEqual(app.version_picker.get(), current)
+                    launch.assert_not_called()
+
+            app.version_picker.set("other")
+            app.switch_version()
+            launch.assert_called_once_with([sys.executable, "-m", "ui"], cwd=target, start_new_session=True)
+            close.assert_called_once()
 
     def test_axis_gating_and_idle_unconfirmed_latch(self):
         app = self.app

@@ -37,6 +37,25 @@ STOPPABLE_ACTIONS = (*MOTOR_ACTIONS, "encoder", "pso_analyze")
 TUNING_ACTIONS = ("tuning", "save", "advanced_save")
 
 
+def bench_versions():
+    try:
+        records = subprocess.check_output(
+            ["git", "worktree", "list", "--porcelain", "-z"], cwd=WORKSPACE,
+            stderr=subprocess.DEVNULL, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return {WORKSPACE.name: WORKSPACE}
+
+    versions = {}
+    for record in os.fsdecode(records).split("\0\0"):
+        fields = dict(field.split(" ", 1) for field in record.split("\0") if " " in field)
+        branch = fields.get("branch", "").removeprefix("refs/heads/")
+        if branch in ("kenny-pso", "hall"):
+            path = Path(fields["worktree"]).resolve()
+            if (path / "ui" / "__main__.py").is_file():
+                versions[branch] = path
+    return versions if WORKSPACE in versions.values() else {WORKSPACE.name: WORKSPACE}
+
+
 def fault_text(faults):
     return "  ".join(f"{name.removesuffix('_error')} {int(mask):#x}"
                      for name, mask in faults.items() if mask not in (None, ""))
@@ -55,6 +74,8 @@ class BenchApp:
         self.palette = DARK
         self.dark = tk.BooleanVar(master=root, value=True)
         self.messages = SimpleQueue()
+        self.versions = bench_versions()
+        self.version = next(name for name, path in self.versions.items() if path == WORKSPACE)
         self.process = self.action = None
         self.status = None
         self.reviewing_stop = self.idle_unconfirmed = self.closing = False
@@ -129,7 +150,14 @@ class BenchApp:
         header = ttk.Frame(self.root, padding=(16, 12))
         header.pack(fill="x")
         ttk.Label(header, image=self.brand_mark).grid(row=0, column=0, rowspan=2, padx=(0, 10))
-        ttk.Label(header, text="ODrive Bench", style="Title.TLabel").grid(row=0, column=1, sticky="w")
+        title_line = ttk.Frame(header)
+        title_line.grid(row=0, column=1, sticky="w")
+        ttk.Label(title_line, text="ODrive Bench", style="Title.TLabel").pack(side="left")
+        ttk.Label(title_line, text="Version", style="Muted.TLabel").pack(side="left", padx=(16, 6))
+        self.version_picker = ttk.Combobox(title_line, values=tuple(self.versions), width=13, state="readonly")
+        self.version_picker.set(self.version)
+        self.version_picker.bind("<<ComboboxSelected>>", self.switch_version)
+        self.version_picker.pack(side="left")
         drive_line = ttk.Frame(header)
         drive_line.grid(row=1, column=1, sticky="w", pady=(5, 0))
         self.drive_badge = ttk.Label(drive_line, textvariable=self.drive_state, style="DriveCaution.TLabel")
@@ -320,8 +348,29 @@ class BenchApp:
     def selected(self):
         return int(self.axis.get()[1])
 
+    def can_switch_version(self):
+        return (len(self.versions) > 1 and self.process is None
+                and not (self.idle_unconfirmed or self.reviewing_stop or self.closing)
+                and (self.status is None or self.status["both_idle"]))
+
+    def switch_version(self, _event=None):
+        choice = self.version_picker.get()
+        if choice == self.version:
+            return
+        if self.can_switch_version() and choice in self.versions:
+            try:
+                subprocess.Popen([sys.executable, "-m", "ui"], cwd=self.versions[choice], start_new_session=True)
+            except OSError as exc:
+                self.append(str(exc), "error")
+                self.activity.set(f"Could not open {choice}")
+            else:
+                self.destroy()
+                return
+        self.version_picker.set(self.version)
+
     def sync(self, *_args):
         busy = self.process is not None
+        self.version_picker.configure(state="readonly" if self.can_switch_version() else "disabled")
         status = self.status
         idle = bool(status and status["both_idle"] and not self.idle_unconfirmed)
         axis = status["axes"][self.selected] if status else None
