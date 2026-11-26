@@ -42,14 +42,17 @@ The GUI uses Tkinter and Matplotlib in the workspace Python environment.
 The desktop app and its assets live in `ui/`. Motor control and terminal
 commands live in `motor/`. The config, logs, and tests stay at the
 workspace root. In the pinned **ODrive Bench** app, use **Version** to
-switch between the `kenny-pso` and `hall` worktrees. The window reopens
-using the selected worktree's config and logs.
+switch between the `kenny-pso` and `hall` worktrees. The window stays open
+and checks the drive using the selected worktree's code and configuration.
+**Open logs** opens that worktree's logs.
 
 Use **Check drive** to refresh both axes, select an axis, and clear any
 faults. **Calibrate A/B** runs calibration in RAM and requires an existing
-incremental encoder configuration. Use the CLI for encoder-mode changes and
-AMS SPI setup. A calibrated AS5047P or AS5048A can be used in GUI speed tests
-when it passes preflight.
+incremental encoder configuration. When M0 is configured for AMS SPI,
+**Calibrate SPI** first asks you to approve setup and reboot. It then asks
+you to turn the unloaded shaft one full revolution by hand and confirm
+before powered calibration. Successful SPI calibration is saved and checked
+after reboot. Use the CLI to switch the drive back to A/B mode.
 
 **Control** is the default. It runs `control_m0.py` on M0 and chooses
 position below 200 RPM in magnitude or torque at 200 RPM and above.

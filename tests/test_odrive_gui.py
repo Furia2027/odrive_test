@@ -257,6 +257,53 @@ raise SystemExit(worker.main())
             command.assert_called_once_with(load.return_value, check_cancel=operator.check_cancel, notify=operator.emit)
             operator.confirm.assert_not_called()
 
+    def test_spi_calibration_uses_configured_workflow(self):
+        operator = Mock()
+        for mode, enabled in (("ams_spi", True), ("incremental", False), (None, False)):
+            with self.subTest(mode=mode):
+                cfg = {"encoder_mode": mode}
+                with (patch.object(worker.core, "load_config", return_value=cfg),
+                      patch.object(worker.calibrate_m0, "calibrate") as run):
+                    worker.perform("calibrate", 0, None, operator)
+                run.assert_called_once_with(
+                    cfg, allow_encoder_switch=enabled,
+                    confirm=operator.confirm_calibration if enabled else operator.confirm,
+                    check_cancel=operator.check_cancel,
+                )
+
+    def test_spi_calibration_requires_two_current_prompt_approvals(self):
+        script = """
+from ui import worker
+
+def perform(action, axis, rpm, operator, options):
+    operator.confirm_calibration("Setup and reboot")
+    operator.confirm_calibration("Hand-turn check before motion")
+
+worker.perform = perform
+raise SystemExit(worker.main())
+"""
+        with subprocess.Popen([sys.executable, "-u", "-c", script, "calibrate", "0"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True) as child:
+            self.addCleanup(child.kill)
+            self.assertTrue(select.select([child.stdout], [], [], 5)[0])
+            self.assertEqual(json.loads(child.stdout.readline()), [
+                "calibration_confirm", {"id": 1, "description": "Setup and reboot", "setup": True},
+            ])
+            child.stdin.write('{"prompt_id": 1, "value": "confirm"}\n')
+            child.stdin.flush()
+            self.assertEqual(json.loads(child.stdout.readline()), ["approved", None])
+            self.assertEqual(json.loads(child.stdout.readline()), [
+                "calibration_confirm", {"id": 2, "description": "Hand-turn check before motion", "setup": False},
+            ])
+            child.stdin.write('{"prompt_id": 1, "value": "confirm"}\n')
+            child.stdin.flush()
+            self.assertFalse(select.select([child.stdout], [], [], 0.1)[0])
+            child.stdin.write('{"prompt_id": 2, "value": "confirm"}\n')
+            child.stdin.flush()
+            self.assertEqual(json.loads(child.stdout.readline()), ["approved", None])
+            self.assertEqual(child.wait(timeout=5), 0, child.stderr.read())
+
     def test_status_propagates_usb_link_loss(self):
         operator = Mock()
         with patch.object(worker.core, "find_odrive", side_effect=ChannelBrokenException()):
@@ -332,13 +379,15 @@ class BenchDesktopTest(unittest.TestCase):
             time.sleep(0.005)
         return longest
 
-    def test_version_switch_honors_idle_and_opens_selected_worktree(self):
+    def test_version_switch_keeps_window_and_routes_worker_to_target(self):
         app = self.app
         current = app.version
         target = Path("/tmp/bench version")
         app.versions["other"] = target
         app.version_picker.configure(values=tuple(app.versions))
-        with (patch.object(gui.subprocess, "Popen") as launch, patch.object(app, "destroy") as close):
+        app.drafts[(0, "position")] = {"test": "draft"}
+        with (patch.object(gui.subprocess, "Popen") as launch,
+              patch.object(gui.os, "set_blocking"), patch.object(gui, "Thread")):
             for guard, value in (("process", Mock()), ("idle_unconfirmed", True),
                                  ("status", {"both_idle": False})):
                 with patch.object(app, guard, value):
@@ -349,8 +398,18 @@ class BenchDesktopTest(unittest.TestCase):
 
             app.version_picker.set("other")
             app.switch_version()
-            launch.assert_called_once_with([sys.executable, "-m", "ui"], cwd=target, start_new_session=True)
-            close.assert_called_once()
+            self.assertTrue(self.root.winfo_exists())
+            self.assertEqual(app.version, "other")
+            self.assertEqual(app.activity.get(), "Loading other…")
+            self.assertEqual(launch.call_args.args[0], [sys.executable, "-u", "-m", "ui.worker", "status", "0"])
+            self.assertEqual(launch.call_args.kwargs["cwd"], target)
+            self.assertEqual(app.drafts, {})
+            app.finish_worker(1)
+
+            app.version_picker.set(current)
+            app.switch_version()
+            self.assertEqual(launch.call_args.kwargs["cwd"], app.versions[current])
+            self.assertEqual(app.drafts[(0, "position")], {"test": "draft"})
 
     def test_axis_gating_and_idle_unconfirmed_latch(self):
         app = self.app

@@ -17,7 +17,7 @@ from tkinter import ttk
 from PIL import Image, ImageTk
 
 
-from motor.paths import LOGS, WORKSPACE
+from motor.paths import WORKSPACE
 from motor.live import POSITION_BOUNDARY_RPM, effective_mode
 from .pso_panel import PsoPanel
 from .telemetry import FIELDS, TrialLog, TelemetryCharts, number
@@ -98,9 +98,11 @@ class BenchApp:
         self.rpm_pending = None
         self.last_request = self.accepted_rpm = math.nan
         self.next_heartbeat = 0
-        self.drafts = {}
+        self.version_drafts = {self.version: {}}
+        self.drafts = self.version_drafts[self.version]
         self.editor = None
         self.pso = self.pso_prompt = None
+        self.calibration_prompt_id = None
         self.teleop_state = ("holding", "")
         self.teleop_default = 50.0
 
@@ -353,20 +355,43 @@ class BenchApp:
                 and not (self.idle_unconfirmed or self.reviewing_stop or self.closing)
                 and (self.status is None or self.status["both_idle"]))
 
+    @property
+    def workspace(self):
+        return self.versions[self.version]
+
     def switch_version(self, _event=None):
         choice = self.version_picker.get()
         if choice == self.version:
             return
-        if self.can_switch_version() and choice in self.versions:
-            try:
-                subprocess.Popen([sys.executable, "-m", "ui"], cwd=self.versions[choice], start_new_session=True)
-            except OSError as exc:
-                self.append(str(exc), "error")
-                self.activity.set(f"Could not open {choice}")
-            else:
-                self.destroy()
-                return
-        self.version_picker.set(self.version)
+        if not self.can_switch_version() or choice not in self.versions:
+            self.version_picker.set(self.version)
+            return
+        if self.editor and self.editor.snapshot and self.editor.dirty():
+            self.version_picker.set(self.version)
+            self.append("Save your changes or close the tuning editor before switching versions.", "warning")
+            return
+        self.close_editor()
+        self.close_pso()
+        self.version = choice
+        self.drafts = self.version_drafts.setdefault(choice, {})
+        self.status = None
+        if self.trial:
+            self.trial.close()
+            self.trial = None
+            self.draw_plot()
+        self.run_logged = self.recording = self.frozen = self.browsing = False
+        self.freeze_button.configure(text="Freeze view")
+        self.target_label.pack_forget()
+        self.log_name.set("")
+        self.params.set("Settings appear when a test starts.")
+        self.telemetry.set("No motor trial yet")
+        self.result.set("No operation recorded.")
+        self.result_label.configure(style="Panel.TLabel")
+        self.append(f"Switched to {choice}.")
+        self.refresh()
+        self.activity_label.configure(style="TLabel")
+        self.activity.set(f"Loading {choice}…" if self.process else "Check drive")
+        self.sync()
 
     def sync(self, *_args):
         busy = self.process is not None
@@ -398,7 +423,9 @@ class BenchApp:
                 live_issue = f"Position live ceiling must be below {POSITION_BOUNDARY_RPM:g} RPM."
         self.check_button.configure(state="disabled" if busy else "normal")
         self.clear_button.configure(state="normal" if idle and not busy else "disabled")
-        self.cal_button.configure(state="normal" if cal_possible and not busy else "disabled")
+        self.cal_button.configure(state="normal" if cal_possible and not busy else "disabled",
+                                  text="Calibrate SPI" if axis and axis.get("encoder_mode") == "ams_spi"
+                                  else "Calibrate A/B")
         can_run = idle and not busy and (monitor or (not motion_issue and valid_rpm))
         self.run_button.configure(state="normal" if can_run else "disabled",
                                   text="Monitor encoder" if monitor else "Run test")
@@ -527,7 +554,7 @@ class BenchApp:
         if options:
             argv.append(f"--options={json.dumps(options, allow_nan=False)}")
         try:
-            process = subprocess.Popen(argv, cwd=WORKSPACE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            process = subprocess.Popen(argv, cwd=self.workspace, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                        errors="replace")
         except OSError as exc:
@@ -595,7 +622,7 @@ class BenchApp:
             self.activity_label.configure(style="TLabel")
             self.result.set("Waiting for operation result.")
             self.result_label.configure(style="Panel.TLabel")
-            label = {"calibrate": "A/B calibration", "clear": "Clear faults", "encoder": "Encoder monitor"}
+            label = {"calibrate": self.cal_button.cget("text"), "clear": "Clear faults", "encoder": "Encoder monitor"}
             self.append(f"{self.axis.get()} · {self.mode.get()} · {rpm:+g} RPM" if rpm is not None else
                         f"{self.axis.get()} · {label[action]}")
 
@@ -894,8 +921,12 @@ class BenchApp:
             self.activity.set("Starting…")
             if self.pso_prompt:
                 self.answer_pso(response)
-            elif not self.send("confirm"):
-                self.stop()
+            else:
+                if self.calibration_prompt_id is not None:
+                    response = json.dumps({"prompt_id": self.calibration_prompt_id, "value": response})
+                    self.calibration_prompt_id = None
+                if not self.send(response):
+                    self.stop()
 
     def stop(self):
         if self.process is not None and self.action in STOPPABLE_ACTIONS and not self.stop_requested:
@@ -929,13 +960,13 @@ class BenchApp:
 
     def open_logs(self):
         try:
-            subprocess.Popen(["xdg-open", str(LOGS)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.Popen(["xdg-open", str(self.workspace / "logs")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError as exc:
             self.append(str(exc), "error")
 
     def accept_log(self, path):
         path = Path(path)
-        if path.parent != LOGS:
+        if path.parent != self.workspace / "logs":
             return
         try:
             trial = TrialLog(path)
@@ -950,7 +981,7 @@ class BenchApp:
         self.browsing = False
         self.plotted_at = 0
         self.freeze_button.configure(text="Freeze view")
-        self.log_name.set(str(path.relative_to(WORKSPACE)))
+        self.log_name.set(str(path.relative_to(self.workspace)))
         self.params.set("Loading run settings…")
         self.draw_plot()
         self.append(f"Recording {path.name}")
@@ -1070,6 +1101,7 @@ class BenchApp:
         self.confirmation.pack_forget()
         self.awaiting_confirmation = False
         self.pso_prompt = None
+        self.calibration_prompt_id = None
         if action in PSO_OFFLINE:
             if self.stop_requested and not self.idle_unconfirmed:
                 self.activity.set("Both axes IDLE" if self.status and self.status["both_idle"] else "Check drive")
@@ -1187,6 +1219,11 @@ class BenchApp:
     def handle(self, event, data):
         if event.startswith("pso_"):
             self.handle_pso(event, data)
+        elif event == "calibration_confirm" and self.action == "calibrate" and not self.stop_requested:
+            self.calibration_prompt_id = data["id"]
+            self.show_confirmation(data["description"])
+            if data["setup"]:
+                self.confirm_button.configure(text="Confirm SPI setup")
         elif event == "confirm" and not self.stop_requested:
             self.show_confirmation(data)
         elif event == "approved":

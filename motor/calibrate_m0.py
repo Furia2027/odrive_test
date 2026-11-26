@@ -171,6 +171,8 @@ def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None,
         if any(getattr(dev.axis1.config, name) for name in STARTUP_MOTION):
             raise RuntimeError("M1 has a startup motion action enabled. Disable it before changing M0's encoder mode.")
         prompt += " This will save the board's current configuration and reboot it."
+        if absolute:
+            prompt += " Wait for the hand-turn check before turning the shaft."
     confirm = confirm or confirm_motion
     confirm(prompt)
     if check_cancel is not None:

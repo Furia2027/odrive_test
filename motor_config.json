@@ -33,7 +33,7 @@
   "axes": {
     "m0": {
       "encoder_mode": "ams_spi",
-      "spi_cs_gpio": 4,
+      "spi_cs_gpio": 8,
       "torque": {
         "torque_limit_nm": 1.0,
         "kp": 0.02,
@@ -46,7 +46,7 @@
         "motor_kv": 140.0,
         "torque_constant": null,
         "pole_pairs": 7,
-        "cpr": 2000,
+        "cpr": 16384,
         "bandwidth": 150.0,
         "calib_range": 0.02,
         "current_lim": 40.0,

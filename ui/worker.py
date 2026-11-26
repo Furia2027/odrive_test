@@ -59,14 +59,14 @@ def drive_status():
                 info.update(calibration_issue=str(exc), motion_issue=str(exc))
                 status.append(info)
                 continue
+            info["encoder_mode"] = settings.get("encoder_mode")
             velocity = settings["velocity"]
             info["rpm_range"] = (velocity["min_command_rpm"], velocity["max_command_rpm"])
             try:
                 if not idle:
                     raise RuntimeError("Both axes must be IDLE.")
-                if settings.get("encoder_mode") == "ams_spi":
-                    raise RuntimeError("Run motor.calibrate_m0 to calibrate the configured SPI encoder.")
-                if not settings["encoder_present"] or axis.encoder.config.mode != ENCODER_MODE_INCREMENTAL:
+                if info["encoder_mode"] != "ams_spi" and (
+                        not settings["encoder_present"] or axis.encoder.config.mode != ENCODER_MODE_INCREMENTAL):
                     raise RuntimeError("A/B calibration requires an existing incremental encoder configuration.")
                 core.check_power(dev, settings)
             except RuntimeError as exc:
@@ -94,9 +94,9 @@ class Operator:
         self.running = False
         self.last_heartbeat = None
         self.user_stop = False
-        self.pso_sequence = 0
-        self.pending_pso = None
-        self.pso_answer = Queue(maxsize=1)
+        self.prompt_sequence = 0
+        self.pending_prompt = None
+        self.prompt_answer = Queue(maxsize=1)
         Thread(target=self.listen, args=(stream,), daemon=True).start()
 
     def listen(self, stream):
@@ -125,11 +125,11 @@ class Operator:
                                 except Full:
                                     self.teleop_overflow = True
                             continue
-                        if "pso_id" in request:
-                            prompt = request["pso_id"]
-                            if type(prompt) is int and prompt == self.pending_pso:
-                                self.pending_pso = None
-                                self.pso_answer.put_nowait(request.get("value"))
+                        if "pso_id" in request or "prompt_id" in request:
+                            prompt = request.get("prompt_id", request.get("pso_id"))
+                            if type(prompt) is int and prompt == self.pending_prompt:
+                                self.pending_prompt = None
+                                self.prompt_answer.put_nowait(request.get("value"))
                             continue
                         seq, rpm = request["sequence"], request["rpm"]
                         if type(seq) is not int or seq <= last_sequence:
@@ -201,15 +201,23 @@ class Operator:
         self.emit("approved", None)
         self.check_cancel()
 
+    def confirm_calibration(self, description):
+        if self.ask_prompt("calibration_confirm", description=description, setup=not self.active) != "confirm":
+            raise KeyboardInterrupt("Cancelled before calibration")
+        self.mark_approved()
+
     def ask_pso(self, kind, **details):
+        return self.ask_prompt("pso_prompt", kind=kind, **details)
+
+    def ask_prompt(self, event, **details):
         self.check_cancel()
-        self.pso_sequence += 1
-        self.pending_pso = self.pso_sequence
-        self.emit("pso_prompt", {"kind": kind, "id": self.pso_sequence, **details})
+        self.prompt_sequence += 1
+        self.pending_prompt = self.prompt_sequence
+        self.emit(event, {"id": self.prompt_sequence, **details})
         while True:
             self.check_cancel()
             try:
-                answer = self.pso_answer.get(timeout=0.05)
+                answer = self.prompt_answer.get(timeout=0.05)
             except Empty:
                 continue
             self.check_cancel()
@@ -366,7 +374,10 @@ def perform(action, axis, rpm, operator, options=None):
                                 read_events=operator.take_teleop, notify=operator.notify, **interaction)
         return
     if action == "calibrate":
-        calibrate_m0.calibrate(cfg, allow_encoder_switch=False, **interaction)
+        spi = cfg.get("encoder_mode") == "ams_spi"
+        if spi:
+            interaction["confirm"] = operator.confirm_calibration
+        calibrate_m0.calibrate(cfg, allow_encoder_switch=spi, **interaction)
         return
     interaction["notify"] = operator.notify
     if "ceiling" in options:
