@@ -80,11 +80,24 @@ class Axis:
 
 
 class ODriveTest(unittest.TestCase):
+    def test_position_settings_are_independent_and_validate_before_hardware(self):
+        cfg = core.load_config()
+        cfg["position"]["torque_limit_nm"] = 0.20
+        cfg["torque"] = {"torque_limit_nm": 0.01}
+        with patch.object(control, "find_odrive", side_effect=RuntimeError("hardware entry")) as find:
+            with self.assertRaisesRegex(RuntimeError, "hardware entry"):
+                control.run_position(30, cfg)
+            find.assert_called_once()
+            cfg["position"]["following_limit_turns"] = cfg["position"]["max_lead_turns"]
+            with self.assertRaisesRegex(ValueError, r"axes.m0.position.following_limit_turns"):
+                control.run_position(30, cfg)
+            find.assert_called_once()
+
     def setUp(self):
         self.raw = json.loads(core.CONFIG_PATH.read_text())
         for key in ("encoder_mode", "spi_cs_gpio"):
             self.raw["axes"]["m0"].pop(key, None)
-        self.raw["axes"]["m0"]["torque"] = {"torque_limit_nm": 0.10, "kp": 0.02, "ki": 0.05}
+        self.raw["axes"]["m0"]["torque"].update(torque_limit_nm=0.10, kp=0.02, ki=0.05)
         temp = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temp)
         self.config_path = self.root / "motor_config.json"
@@ -101,11 +114,12 @@ class ODriveTest(unittest.TestCase):
 
     def test_control_routes_signed_targets_before_arming(self):
         cfg = core.load_config()
+        cfg["control"]["position_below_rpm"] = 120
         with patch.object(control, "run_position") as position, patch.object(torque, "run") as high:
-            for rpm in (30, -30, 199, -199, 200, -200, 201, -201):
+            for rpm in (30, -30, 119, -119, 120, -120, 121, -121):
                 control.run(rpm, cfg, capture=False)
-        self.assertEqual([c.args[0] for c in position.call_args_list], [30, -30, 199, -199])
-        self.assertEqual([c.args[0] for c in high.call_args_list], [200, -200, 201, -201])
+        self.assertEqual([c.args[0] for c in position.call_args_list], [30, -30, 119, -119])
+        self.assertEqual([c.args[0] for c in high.call_args_list], [120, -120, 121, -121])
         self.assertTrue(all(c.kwargs["capture"] is False for c in [*position.call_args_list, *high.call_args_list]))
 
     def test_encoder_monitor_counts_and_stops_when_axis_leaves_idle(self):
@@ -138,6 +152,8 @@ class ODriveTest(unittest.TestCase):
             with self.subTest(action=action, start=start):
                 cfg = core.load_config()
                 cfg["velocity"].update(vel_ramp_rate=10, fast_vel_ramp_rate=10, sample_seconds=0.025)
+                cfg["torque"].update(vel_ramp_rate=10, fast_vel_ramp_rate=10)
+                cfg["position"]["vel_ramp_rate"] = 10
                 cfg["calibration"]["settle_hold_s"] = 0.12
                 cfg["torque"].update(kp=0.002, ki=0.0001)
                 dev = self.control_board(cfg)
@@ -228,16 +244,20 @@ class ODriveTest(unittest.TestCase):
         c.pos_gain = 23.0
         c.enable_gain_scheduling = False
         dev.axis0.encoder.pos_estimate = 2.25
-        dev.axis0.encoder.shadow_count = 4500
+        dev.axis0.encoder.shadow_count = round(2.25 * dev.axis0.encoder.config.cpr)
         return dev
 
     def test_control_position_seeds_caps_and_stalls_once_in_both_directions(self):
-        for rpm, live_cap, expected_cap, configured_gain, expected_gain in (
-            (30, 0.06, 0.06, 10.0, 10.0), (-30, 0.12, 0.08, None, 20.0),
+        for rpm, live_cap, hardware_cap, expected_cap, pos_gain, velocity_i in (
+            (30, 0.40, None, 0.20, 10.0, 0.0),
+            (-30, 0.12, None, 0.12, 20.0, 0.03),
+            (31, 0.40, 0.09, 0.09, 10.0, 0.0),
         ):
             with self.subTest(rpm=rpm):
-                self.raw["axes"]["m0"]["controller"]["pos_gain"] = configured_gain
-                self.raw["axes"]["m0"]["velocity"]["position_vel_gain"] = 0.10
+                profile = self.raw["axes"]["m0"]
+                profile["position"].update(pos_gain=pos_gain, vel_gain=0.10,
+                                           vel_integrator_gain=velocity_i, torque_limit_nm=0.20)
+                profile["hardware"]["torque_lim"] = hardware_cap
                 self.save()
                 cfg = core.load_config()
                 dev = self.control_board(cfg)
@@ -247,12 +267,12 @@ class ODriveTest(unittest.TestCase):
                 clock = 0.0
                 terminal_start = len(sys.stdout.getvalue())
 
-                def admit(board, selected, *, reader):
+                def admit(board, selected, config, *, reader):
                     self.assertEqual(reader(board, selected, expected_state=AXIS_STATE_IDLE).position, 2.25)
                     return 0.025
 
                 def enter(selected, config, **modes):
-                    self.assertEqual(selected.controller.config.pos_gain, expected_gain)
+                    self.assertEqual(selected.controller.config.pos_gain, pos_gain)
                     self.assertEqual(selected.controller.config.vel_gain, 0.10)
                     self.assertEqual(selected.controller.input_pos, 2.25)
                     self.assertEqual(selected.controller.input_vel, 0)
@@ -268,7 +288,7 @@ class ODriveTest(unittest.TestCase):
                     self.assertLess(clock, 2.0)
                     self.assertEqual(axis.controller.config.control_mode, CONTROL_MODE_POSITION_CONTROL)
                     self.assertFalse(axis.controller.config.circular_setpoints)
-                    self.assertEqual(axis.controller.config.vel_integrator_gain, 0)
+                    self.assertEqual(axis.controller.config.vel_integrator_gain, velocity_i)
                     self.assertEqual(axis.motor.config.torque_lim, expected_cap)
 
                 with patch.object(control, "find_odrive", return_value=dev), \
@@ -292,8 +312,11 @@ class ODriveTest(unittest.TestCase):
                     start, *samples, stop = list(csv.DictReader(file))
                 samples = [row for row in samples if row["event"] == "sample"]
                 self.assertEqual(start["control_mode"], "POSITION")
-                self.assertEqual(json.loads(start["config_json"])["trial"]["position_gain"], expected_gain)
-                self.assertEqual(json.loads(start["config_json"])["trial"]["vel_gain"], 0.10)
+                metadata = json.loads(start["config_json"])["trial"]
+                self.assertEqual(metadata["position_gain"], pos_gain)
+                self.assertEqual(metadata["vel_gain"], 0.10)
+                self.assertEqual(metadata["requested_torque_limit_nm"], 0.20)
+                self.assertEqual(metadata["firmware_torque_limit_nm"], expected_cap)
                 self.assertEqual(float(samples[0]["active_position_turns"]), 2.3)
                 self.assertEqual(float(samples[0]["active_velocity_feedforward_rpm"]), 0.0)
                 self.assertEqual(float(samples[0]["initial_position_turns"]), 2.3)
@@ -338,8 +361,9 @@ class ODriveTest(unittest.TestCase):
                         self.assertTrue(axis.controller.config.enable_overspeed_error)
                         if axis.encoder.vel_estimate == 0.0:
                             axis.encoder.vel_estimate = 0.85
-                            axis.encoder.shadow_count += 42
-                            axis.encoder.pos_estimate += 42 / axis.encoder.config.cpr
+                            delta = round(axis.encoder.vel_estimate * 0.025 * axis.encoder.config.cpr)
+                            axis.encoder.shadow_count += delta
+                            axis.encoder.pos_estimate += delta / axis.encoder.config.cpr
                         else:
                             axis.controller.error = CONTROLLER_ERROR_OVERSPEED
                     elif case == "following_error":
@@ -700,20 +724,15 @@ class ODriveTest(unittest.TestCase):
         self.assertFalse(dev.axis0.encoder.config.pre_calibrated)
         self.assertFalse(dev.axis0.motor.config.pre_calibrated)
 
-    def test_legacy_load_keeps_m0_values(self):
-        new = core.load_config()
+    def test_legacy_load_allows_read_only_and_requires_motion_settings(self):
         old = self.raw["axes"]["m0"]
-        for group, options in core.FIRMWARE_OPTIONS.items():
-            for key, (_, default) in options.items():
-                del old[group][key]
-                new[group][key] = default
-        for key in ("controller", "anticogging", "sensorless", "hardware_verified", "encoder_present"):
-            del old[key]
         old["hardware"].update(self.raw["board"])
-        self.raw = {**old, "runtime": self.raw["runtime"],
+        self.raw = {**old, "runtime": {"discovery_timeout_s": 10},
                     "odrive_serial_number": self.raw["odrive_serial_number"]}
         self.save()
-        self.assertEqual(core.load_config(), new)
+        self.assertEqual(core.load_config(read_only=True)["hardware"]["motor_kv"], old["hardware"]["motor_kv"])
+        with self.assertRaisesRegex(ValueError, "idle_timeout_s"):
+            core.load_config()
         with self.assertRaisesRegex(ValueError, "Legacy.*M0"):
             core.load_config(1)
 
@@ -784,21 +803,23 @@ class ODriveTest(unittest.TestCase):
             core.check_anticogging(axis, enable=False)
 
     def test_overspeed_elapsed_time_and_immediate_cutoffs(self):
-        start = vel.overspeed(0, None, 105, 90, 100, 120)
-        self.assertEqual(vel.overspeed(0.08, start, 105, 90, 100, 120), 0)
-        self.assertIsNone(vel.overspeed(0.10, start, 95, 90, 100, 120))
+        hold_s = core.load_config()["safety"]["overspeed_hold_s"]
+        start = vel.overspeed(0, None, 105, 90, 100, 120, hold_s)
+        self.assertEqual(vel.overspeed(0.08, start, 105, 90, 100, 120, hold_s), 0)
+        self.assertIsNone(vel.overspeed(0.10, start, 95, 90, 100, 120, hold_s))
         for args in ((0.16, start, 105, 90), (0, None, -121, 90), (0, None, 95, -101)):
             with self.assertRaises(vel.DiagnosticStop) as error:
-                vel.overspeed(*args, 100, 120)
+                vel.overspeed(*args, 100, 120, hold_s)
             self.assertEqual(error.exception.reason, "overspeed")
 
     def test_stall_elapsed_time_signed_and_resets(self):
-        start = vel.stall(0, None, -25, 1, 30)
-        self.assertEqual(vel.stall(0.20, start, -25, -1, 30), 0)
-        self.assertIsNone(vel.stall(0.49, start, -25, -20, 30))
-        self.assertIsNone(vel.stall(0.49, start, -10, 0, 30))
+        safety = core.load_config()["safety"]
+        start = vel.stall(0, None, -25, 1, 30, safety)
+        self.assertEqual(vel.stall(0.20, start, -25, -1, 30, safety), 0)
+        self.assertIsNone(vel.stall(0.49, start, -25, -20, 30, safety))
+        self.assertIsNone(vel.stall(0.49, start, -10, 0, 30, safety))
         with self.assertRaises(vel.DiagnosticStop) as error:
-            vel.stall(0.51, start, -25, -1, 30)
+            vel.stall(0.51, start, -25, -1, 30, safety)
         self.assertEqual(error.exception.reason, "stall")
 
     def test_csv_rpm_conversion_fault_and_cleanup(self):
@@ -954,7 +975,7 @@ class ODriveTest(unittest.TestCase):
         self.assertFalse(dev.axis1.controller.config.enable_vel_limit)
 
     def test_terminal_arrow_sequences_and_double_tap(self):
-        keyboard = teleop.TerminalKeyboard(-1)
+        keyboard = teleop.TerminalKeyboard(-1, core.load_config()["teleop"])
         self.assertEqual(keyboard.decode(b"\x1b[", 0), ())
         self.assertEqual(keyboard.decode(b"A\x1bOB\x1b[1;2Ablah", 0.05), ("forward", "reverse"))
         self.assertEqual(keyboard.decode(b" ", 0.1), ())
@@ -1030,7 +1051,7 @@ class ODriveTest(unittest.TestCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        keyboard = teleop.TerminalKeyboard(slave)
+        keyboard = teleop.TerminalKeyboard(slave, core.load_config()["teleop"])
         original = termios.tcgetattr(slave)
         with self.assertRaisesRegex(EOFError, "disconnected"):
             with keyboard.terminal():
@@ -1120,6 +1141,7 @@ class ODriveTest(unittest.TestCase):
     def check_teleop_motion(self, mode, pattern, reason):
         cfg = core.load_config()
         cfg["velocity"].update(vel_ramp_rate=3, sample_seconds=0.025)
+        cfg["position"]["vel_ramp_rate"] = cfg["torque"]["vel_ramp_rate"] = 3
         dev = self.control_board(cfg)
         axis = dev.axis0
         controller = axis.controller
@@ -1242,7 +1264,7 @@ class ODriveTest(unittest.TestCase):
         for direction in (1, -1):
             with self.subTest(direction=direction):
                 cfg = core.load_config()
-                cfg["velocity"]["vel_ramp_rate"] = 0.5
+                cfg["torque"]["vel_ramp_rate"] = 0.5
                 dev = self.board(cfg)
                 core.configure_for_calibration(dev, cfg)
                 axis = dev.axis0
@@ -1326,6 +1348,16 @@ class ODriveTest(unittest.TestCase):
                 self.assertTrue(any(float(row["active_torque_limit_nm"]) < 0.012 for row in rows))
                 self.assertAlmostEqual(float(rows[-1]["setpoint_rpm"]), direction * 30)
 
+    def test_firmware_torque_cap_accounts_for_configured_and_live_current(self):
+        cfg = core.load_config()
+        dev = self.control_board(cfg)
+        hardware = cfg["hardware"]
+        motor = dev.axis0.motor.config
+        motor.current_lim = 2
+        self.assertAlmostEqual(torque.motor_torque_cap(motor, hardware, 0.5), 2 * motor.torque_constant)
+        hardware["current_lim"] = 1.5
+        self.assertAlmostEqual(torque.motor_torque_cap(motor, hardware, 0.5), 1.5 * motor.torque_constant)
+
     def test_torque_pi_uses_measured_dt_and_recovers_from_saturation(self):
         command, integral = torque.pi_step(0.1, 0.1, 0.0, 0.2, 0.5, 0.10)
         self.assertAlmostEqual(command, 0.025)
@@ -1377,7 +1409,7 @@ class ODriveTest(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "USB.*30 Hz"):
                             torque.run(30, cfg, dev)
                     else:
-                        self.assertEqual(torque.admit_control_period(dev, dev.axis0), expected)
+                        self.assertEqual(torque.admit_control_period(dev, dev.axis0, cfg), expected)
                         self.assertAlmostEqual(reads[-1] - reads[-2], expected)
                         self.assertGreaterEqual(clock, 2)
                 self.assertEqual(dev.axis0.requests, [])
@@ -1389,7 +1421,7 @@ class ODriveTest(unittest.TestCase):
         core.configure_for_calibration(dev, cfg)
         with patch.object(torque, "admit_control_period", return_value=1 / 30), \
                 patch.object(torque, "confirm_motion") as confirm:
-            with self.assertRaisesRegex(RuntimeError, "watchdog must exceed two control periods"):
+            with self.assertRaisesRegex(ValueError, r"torque.watchdog_timeout_s.*two admitted control periods"):
                 torque.run(30, cfg, dev)
         confirm.assert_not_called()
         self.assertEqual(dev.axis0.requests, [])
@@ -1412,16 +1444,15 @@ class ODriveTest(unittest.TestCase):
 
     def test_torque_overspeed_ratio_programs_and_logs_trip_in_both_directions(self):
         for rpm, ratio, expected_trip, expected_cap in (
-                (1000, None, 1224, 1.0),
+                (1000, 2.00, 2040, 1.0),
                 (1000, 1.20, 1224, 1.0),
                 (1000, 1.10, 1122, 1.0),
                 (-1000, 1.10, 1122, 1.0)):
             with self.subTest(rpm=rpm, ratio=ratio):
                 cfg = core.load_config()
-                cfg["velocity"]["vel_limit_tolerance"] = 1.30 if ratio is not None else 1.20
+                cfg["velocity"]["vel_limit_tolerance"] = 1.30
                 cfg["torque"]["torque_limit_nm"] = 1.0
-                if ratio is not None:
-                    cfg["torque"]["overspeed_ratio"] = ratio
+                cfg["torque"]["overspeed_ratio"] = ratio
                 dev = self.board(cfg)
                 core.configure_for_calibration(dev, cfg)
                 axis = dev.axis0
@@ -1450,17 +1481,18 @@ class ODriveTest(unittest.TestCase):
                 with path.open() as file:
                     start, stop = list(csv.DictReader(file))
                 trial = json.loads(start["config_json"])["trial"]
-                self.assertEqual(trial["overspeed_ratio"], ratio if ratio is not None else 1.20)
+                self.assertEqual(trial["overspeed_ratio"], ratio)
                 self.assertAlmostEqual(trial["firmware_overspeed_rpm"], expected_trip)
                 self.assertEqual(stop["stop_reason"], "overspeed")
                 self.assertEqual(stop["controller_error"], str(CONTROLLER_ERROR_OVERSPEED))
                 self.assertEqual(stop["idle_confirmed"], "True")
 
-    def test_torque_overspeed_ratio_defaults_to_the_shared_tolerance(self):
+    def test_torque_overspeed_ratio_requires_its_own_setting(self):
         cfg = core.load_config()
         cfg["velocity"]["vel_limit_tolerance"] = 1.35
         cfg["torque"].pop("overspeed_ratio", None)
-        self.assertEqual(torque.validate_trial(1000, cfg)["overspeed_ratio"], 1.35)
+        with self.assertRaisesRegex(ValueError, r"axes.m0.torque.overspeed_ratio"):
+            torque.validate_trial(1000, cfg)
         cfg["torque"]["overspeed_ratio"] = 1.0
         self.assertEqual(torque.validate_trial(1000, cfg)["overspeed_ratio"], 1.0)
 
@@ -1511,7 +1543,7 @@ class ODriveTest(unittest.TestCase):
             with self.subTest(direction=direction):
                 cfg = core.load_config()
                 cfg["hardware"]["torque_constant"] = 0.060
-                cfg["controller"]["torque_ramp_rate"] = 0.5
+                cfg["torque"]["torque_ramp_rate"] = 0.5
                 cfg["torque"]["kp"] = 0.90
                 cfg["torque"]["torque_limit_nm"] = 1.0
                 dev = self.board(cfg)
@@ -1568,7 +1600,7 @@ class ODriveTest(unittest.TestCase):
         for direction in (1, -1):
             with self.subTest(direction=direction):
                 cfg = core.load_config()
-                cfg["velocity"]["vel_ramp_rate"] = 10.0
+                cfg["torque"]["vel_ramp_rate"] = 10.0
                 dev = self.board(cfg)
                 core.configure_for_calibration(dev, cfg)
                 axis = dev.axis0
@@ -1624,7 +1656,7 @@ class ODriveTest(unittest.TestCase):
             invalid = {**cfg, "torque": {**cfg["torque"], "overspeed_ratio": ratio}}
             with self.subTest(ratio=ratio), self.assertRaisesRegex(ValueError, "overspeed_ratio"):
                 torque.run(30, invalid)
-        cfg["controller"]["torque_ramp_rate"] = 0
+        cfg["torque"]["torque_ramp_rate"] = 0
         with self.assertRaisesRegex(ValueError, "torque_ramp_rate"):
             torque.run(30, cfg)
 
@@ -1636,7 +1668,7 @@ class ODriveTest(unittest.TestCase):
                 ("idle", "fault", "IDLE not confirmed")):
             with self.subTest(case=case):
                 cfg = core.load_config()
-                cfg["velocity"]["vel_ramp_rate"] = 0.5
+                cfg["torque"]["vel_ramp_rate"] = 0.5
                 dev = self.board(cfg)
                 core.configure_for_calibration(dev, cfg)
                 axis = dev.axis0
@@ -1655,7 +1687,7 @@ class ODriveTest(unittest.TestCase):
                     elif case == "overspeed":
                         if axis.encoder.vel_estimate == 0.0:
                             axis.encoder.vel_estimate = 160 / 60
-                            axis.encoder.shadow_count += 135
+                            axis.encoder.shadow_count += round(160 / 60 * 0.025 * axis.encoder.config.cpr)
                         else:
                             axis.controller.error = CONTROLLER_ERROR_OVERSPEED
                     elif case == "time":

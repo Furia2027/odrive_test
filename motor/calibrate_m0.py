@@ -101,7 +101,7 @@ def save_and_reboot(dev, cfg, *, changing_encoder=False):
         dev.reboot()
     except ChannelBrokenException:
         pass  # A reboot can drop USB before the firmware acknowledges the request.
-    time.sleep(0.5)
+    time.sleep(cfg["calibration"]["reboot_wait_s"])
     dev = find_odrive(cfg)
     verify_board(dev, cfg)
     if not dev.user_config_loaded:
@@ -208,7 +208,7 @@ def calibrate(cfg, *, spi_cs_gpio=None, allow_encoder_switch=True, confirm=None,
         if not 0 <= rate < 0.005:
             raise RuntimeError("SPI error rate is too high for calibration")
         delta = (end_count - start_count + 2**31) % 2**32 - 2**31
-        if not math.isclose(abs(delta), AMS_SPI_CPR, rel_tol=0.01):
+        if not math.isclose(abs(delta), AMS_SPI_CPR, rel_tol=cal["spi_turn_tolerance"]):
             raise RuntimeError(f"SPI one-turn check measured {delta:+d} counts, expected about ±{AMS_SPI_CPR}")
 
     complete = False

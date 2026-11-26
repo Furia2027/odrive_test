@@ -15,13 +15,13 @@ from typing import NamedTuple
 
 import numpy as np
 
-from motor import calibrate_m0, control_m0, motor_core, tuning, vel_m0
+from motor import calibrate_m0, control_m0, motor_core, torque_m0, tuning, vel_m0
 from motor.live import effective_mode
 from motor.paths import LOGS
 from motor.vel_m0 import check_faults
 
 from .pso_model import (Metrics, Setup, fit, interval_speed_changes, measurement_window, one_step_rpm,
-                        read_trial, setup_for, simulate, velocity_setup)
+                        position_pso_settings, read_trial, setup_for, simulate, velocity_setup)
 from .recorder import read_recorder, recorder_paths
 
 
@@ -60,6 +60,8 @@ def recording_order(trial):
 
 
 def load_trials(mode, cfg, *, logs_dir=None, report=None, check_cancel=None):
+    if mode == "position":
+        position_pso_settings(cfg)
     captures, skipped, issues = defaultdict(list), Counter(), []
     for path in sorted((LOGS if logs_dir is None else logs_dir).glob(f"m0_{mode}_*.csv")):
         if check_cancel is not None:
@@ -866,9 +868,10 @@ def make_draft(mode, revision, gains):
     return {"revision": revision, "edits": dict(zip(GAIN_FIELDS[mode], gains, strict=True))}
 
 
-def reference_pair(mode, rpm, gains, *, baseline=None):
+def reference_pair(mode, rpm, gains, *, cfg, baseline=None):
+    boundary = motor_core.mode_settings(cfg, "control")["position_below_rpm"] if mode != "velocity" else None
     if (type(rpm) not in (float, int) or not math.isfinite(rpm)
-            or (mode != "velocity" and effective_mode("auto", rpm) != mode)
+            or (mode != "velocity" and effective_mode("auto", rpm, boundary) != mode)
             or not 0 < abs(rpm) <= max(SPEEDS[mode])):
         raise ValueError("Reference RPM must use the selected mode and stay within its initial validation speeds.")
     # Capture the validated saved pair even when candidate search bounds are
@@ -891,9 +894,8 @@ def bounded_pair(mode, gains):
 
 
 def trial_duration(mode, rpm, cfg):
-    velocity = cfg["velocity"]
-    ramp = velocity["fast_vel_ramp_rate"] if (
-        mode in ("torque", "velocity") and abs(rpm) > velocity["fast_ramp_above_rpm"]) else velocity["vel_ramp_rate"]
+    settings = cfg[mode]
+    ramp = settings["vel_ramp_rate"] if mode == "position" else torque_m0.ramp_rate(settings, rpm)
     return math.ceil(abs(rpm) / (60 * ramp) + 8)
 
 
@@ -920,6 +922,14 @@ def settled_drive(cfg, check_cancel):
 
 def run_trial(mode, rpm, draft, *, approve=None, check_cancel=None, emit=None, expected_setup=None):
     cfg = tuning.draft_config(0, mode, draft)
+    if mode == "position":
+        position_pso_settings(cfg)
+        control_m0.validate_trial(rpm, cfg)
+    elif mode == "torque":
+        boundary = motor_core.mode_settings(cfg, "control")["position_below_rpm"]
+        if effective_mode("auto", rpm, boundary) != mode:
+            raise ValueError("This PSO target is below the configured Control boundary for torque mode.")
+        torque_m0.validate_trial(rpm, cfg)
     events = {}
     duration = trial_duration(mode, rpm, cfg)
     deadline = None
@@ -1094,7 +1104,7 @@ def main():
         if args.reference is not None:
             rpm = args.reference
             reference = reference_pair(mode, rpm, args.gains if args.gains is not None else baseline,
-                                       baseline=baseline)
+                                       cfg=cfg, baseline=baseline)
             run_trial(mode, rpm, make_draft(mode, revision, reference))
         else:
             trials = load_trials(mode, cfg, logs_dir=args.logs_dir)

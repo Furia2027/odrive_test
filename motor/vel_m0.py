@@ -31,7 +31,7 @@ from .motor_core import (
     confirm_motion, verify_board, ensure_idle, check_power,
     configure_for_calibration, valid_motor_calibration,
     valid_encoder_calibration, axis_name, select_axis, exclusive_motion,
-    firmware_options, check_anticogging, apply_options, fault_codes, PROTECTIONS,
+    firmware_options, check_anticogging, apply_options, fault_codes, PROTECTIONS, mode_settings, validate_rpm,
 )
 from .m0_display import ERROR_KEYS, TelemetryTable, VELOCITY_COLUMNS
 from .live import TARGET_COLUMNS
@@ -43,25 +43,25 @@ class DiagnosticStop(RuntimeError):
         self.reason = reason
 
 
-def overspeed(now, since, estimated, count_rpm, soft_limit, hard_limit):
+def overspeed(now, since, estimated, count_rpm, soft_limit, hard_limit, hold_s):
     if abs(estimated) > hard_limit or (count_rpm is not None and abs(count_rpm) > soft_limit):
         raise DiagnosticStop("overspeed", "Speed exceeds immediate diagnostic limit")
     if abs(estimated) <= soft_limit:
         return None
     if since is None:
         return now
-    if now - since >= 0.15:
+    if now - since >= hold_s:
         raise DiagnosticStop("overspeed", "Estimated speed stayed above diagnostic limit")
     return since
 
 
-def stall(now, since, setpoint, count_rpm, peak_rpm):
-    if (count_rpm is None or abs(setpoint) < min(20.0, 0.9 * peak_rpm)
-            or count_rpm * math.copysign(1, setpoint) >= 0.25 * abs(setpoint)):
+def stall(now, since, setpoint, count_rpm, peak_rpm, safety):
+    if (count_rpm is None or abs(setpoint) < min(safety["stall_activation_rpm"], safety["stall_activation_fraction"] * peak_rpm)
+            or count_rpm * math.copysign(1, setpoint) >= safety["stall_progress_fraction"] * abs(setpoint)):
         return None
     if since is None:
         return now
-    if now - since >= 0.5:
+    if now - since >= safety["stall_hold_s"]:
         raise DiagnosticStop("stall", "Encoder-mode motor stalled or ran backward under command")
     return since
 
@@ -76,7 +76,7 @@ def speed_limits(v, peak_rpm, max_rpm, *, sensorless):
     controller = min(max_rpm, max(v["controller_min_limit_rpm"], peak_rpm + v["controller_headroom_rpm"]))
     tracking = max(v["software_min_limit_rpm"], v["software_target_factor"] * peak_rpm + v["software_headroom_rpm"])
     software = min(max_rpm * v["software_max_command_factor"], tracking)
-    hard = software if sensorless else min(1.25 * software, v["vel_limit_tolerance"] * controller)
+    hard = software if sensorless else min(v["software_hard_limit_factor"] * software, v["vel_limit_tolerance"] * controller)
     return controller, software, hard
 
 
@@ -106,12 +106,15 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         check_setup=None, show_readings=None):
     confirm = confirm or confirm_motion
     v, s, h = cfg["velocity"], cfg["safety"], cfg["hardware"]
-    if not math.isfinite(rpm) or not v["min_command_rpm"] <= abs(rpm) <= v["max_command_rpm"]:
-        raise ValueError(f"RPM must be within +/-{v['min_command_rpm']} to +/-{v['max_command_rpm']}")
-    if sensorless and not cfg["sensorless"]["verified"]:
-        raise ValueError(f"{axis_name(cfg)} sensorless settings are unverified")
-    if sensorless and not 550 <= abs(rpm) <= 800:
-        raise ValueError("Sensorless bench test requires a signed target between 550 and 800 RPM")
+    validate_rpm(rpm, cfg)
+    gains = v
+    if sensorless:
+        if not cfg["sensorless"]["verified"]:
+            raise ValueError(f"{axis_name(cfg)} sensorless settings are unverified")
+        gains = mode_settings(cfg, "sensorless")
+        minimum, maximum = gains["min_command_rpm"], gains["max_command_rpm"]
+        if not minimum <= abs(rpm) <= maximum:
+            raise ValueError(f"Sensorless bench test requires a signed target between {minimum:g} and {maximum:g} RPM")
     if live is not None and sensorless:
         raise ValueError("Live RPM requires an encoder-velocity bench test")
     if pso_capture and (cfg["axis_index"] != 0 or not cfg["encoder_present"] or sensorless or live is not None):
@@ -157,7 +160,6 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
         v, peak_rpm, max_rpm, sensorless=sensorless)
     if live is not None:
         active_rpm_limit, _, _ = speed_limits(v, live.ceiling, max_rpm, sensorless=False)
-    gains = cfg["sensorless"] if sensorless else v
     kp, ki = gains["vel_gain"], gains["vel_integrator_gain"]
     if teleop:
         print(f"{mode} {axis_name(cfg)} | ceiling {live.ceiling:g} RPM | ramp {ramp*60:g} RPM/s")
@@ -244,13 +246,13 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
                     print("Phase check unavailable. Run A/B calibration before the sensorless test.")
             ramp_cfg = a.config.sensorless_ramp
             estimator = a.sensorless_estimator.config
-            handoff = math.copysign(550 / 60, rpm)
+            handoff = math.copysign(gains["handoff_rpm"] / 60, rpm)
             electrical_speed = handoff * math.tau * h["pole_pairs"]
             settings = (
-                (ramp_cfg, "current", min(3.0, h["current_lim"] / 2)),
-                (ramp_cfg, "ramp_time", 0.4),
-                (ramp_cfg, "ramp_distance", math.copysign(math.pi, rpm)),
-                (ramp_cfg, "accel", electrical_speed / 2),
+                (ramp_cfg, "current", min(gains["startup_current_a"], h["current_lim"] * gains["startup_current_fraction"])),
+                (ramp_cfg, "ramp_time", gains["ramp_time_s"]),
+                (ramp_cfg, "ramp_distance", math.copysign(gains["ramp_distance_rad"], rpm)),
+                (ramp_cfg, "accel", electrical_speed / gains["acceleration_time_s"]),
                 (ramp_cfg, "vel", electrical_speed),
                 (ramp_cfg, "finish_on_vel", True),
                 (ramp_cfg, "finish_on_distance", False),
@@ -283,7 +285,7 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
             a.watchdog_feed()
             a.config.enable_watchdog = True
             a.requested_state = state
-            deadline = time.monotonic() + 4
+            deadline = time.monotonic() + gains["startup_timeout_s"]
             while time.monotonic() < deadline:
                 a.watchdog_feed()
                 errors = fault_codes(a, sensorless=True)
@@ -291,7 +293,7 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
                 if not s["operating_min_v"] <= dev.vbus_voltage <= s["operating_max_v"]:
                     raise RuntimeError("Bus voltage outside diagnostic range")
                 if (a.current_state == state and a.lockin_state == LOCKIN_STATE_INACTIVE
-                        and math.isclose(a.controller.vel_setpoint, handoff, abs_tol=0.1)):
+                        and math.isclose(a.controller.vel_setpoint, handoff, abs_tol=gains["handoff_tolerance_rpm"] / 60)):
                     break
                 time.sleep(cfg["runtime"]["closed_loop_poll_s"])
             else:
@@ -374,19 +376,19 @@ def run(rpm, cfg, dev=None, *, sensorless=False, continuous=False,
             if not pso_capture or count_rpm is not None:
                 table.sample(now-t0, *values, errors=errors)
             fast_since = overspeed(now, fast_since, estimated, None if sensorless else count_rpm,
-                                   software_speed_limit, hard_speed_limit)
+                                   software_speed_limit, hard_speed_limit, s["overspeed_hold_s"])
             if not s["operating_min_v"] <= bus <= s["operating_max_v"]:
                 raise RuntimeError("Bus voltage outside diagnostic range")
             if sensorless:
-                if estimated * rpm < 0 or abs(estimated) < 275:
+                if estimated * rpm < 0 or abs(estimated) < gains["stall_min_rpm"]:
                     raise DiagnosticStop("stall", "Sensorless estimator lost speed or reversed")
-                if now-t0 >= 5:
+                if now-t0 >= gains["diagnostic_seconds"]:
                     diagnostic_window_complete = True
                     if not continuous:
                         reason = "normal_completion"
                         break
             elif live is None or command_rpm != 0:
-                tracking_bad_since = stall(now, tracking_bad_since, setpoint, count_rpm, peak_rpm)
+                tracking_bad_since = stall(now, tracking_bad_since, setpoint, count_rpm, peak_rpm, s)
             if live is not None:
                 was_braking = live.braking
                 desired = live.update(now, setpoint, estimated, count_rpm, ramp * 60)

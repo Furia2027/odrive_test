@@ -18,7 +18,8 @@ from PIL import Image, ImageTk
 
 
 from motor.paths import WORKSPACE
-from motor.live import POSITION_BOUNDARY_RPM, effective_mode
+from motor.live import effective_mode
+from motor.motor_core import load_config, mode_settings
 from .pso_panel import PsoPanel
 from .telemetry import FIELDS, TrialLog, TelemetryCharts, number
 from .teleop_keys import TeleopKeys
@@ -29,6 +30,9 @@ ICON = Path(__file__).with_name("odrive-bench.png")
 STOP_ALERT_SECONDS = 5
 HEARTBEAT_INTERVAL = 0.25
 MODES = {"Control": "auto", "Velocity": "velocity", "Encoder": "encoder", "Torque": "torque"}
+# Status sent by the older worktree predates configurable Control and Teleop settings.
+LEGACY_POSITION_BOUNDARY_RPM = 200.0
+LEGACY_TELEOP = {"default_ceiling_rpm": 50.0, "double_tap_s": 0.30}
 SPEED_ACTIONS = ("auto", "velocity", "torque")
 PSO_MOTION = ("pso_reference", "pso_validate")
 PSO_OFFLINE = ("pso_info", "pso_analyze")
@@ -104,14 +108,14 @@ class BenchApp:
         self.pso = self.pso_prompt = None
         self.calibration_prompt_id = None
         self.teleop_state = ("holding", "")
-        self.teleop_default = 50.0
+        self.teleop_default = None
 
         self.axis = tk.StringVar(value="M0")
         self.mode = tk.StringVar(value="Control")
         self.rpm = tk.StringVar()
         self.allow_live = tk.BooleanVar()
         self.ceiling = tk.StringVar()
-        self.teleop_ceiling = tk.StringVar(value="50")
+        self.teleop_ceiling = tk.StringVar()
         self.teleop_text = tk.StringVar()
         self.next_rpm = tk.StringVar()
         self.live_text = tk.StringVar()
@@ -402,12 +406,15 @@ class BenchApp:
         mode = self.mode.get()
         action = MODES[mode]
         monitor = action == "encoder"
+        boundary = self.position_boundary() if action == "auto" else None
         motion_issue = axis["motion_issue"] if axis else ""
         if action in ("auto", "torque"):
             if self.selected != 0:
                 motion_issue = "Control and Torque modes require M0."
             elif status and any(status["axes"][1]["faults"].values()):
                 motion_issue = motion_issue or "Clear the M1 fault before running this M0 test."
+        if action == "auto" and axis:
+            motion_issue = motion_issue or axis.get("control_issue", "")
         cal_possible = idle and not axis["calibration_issue"]
         rpm = number(self.rpm.get())
         limits = axis["rpm_range"] if axis else None
@@ -418,9 +425,9 @@ class BenchApp:
             valid_rpm = abs(rpm) <= ceiling <= limits[1]
             if not valid_rpm:
                 live_issue = f"Live ceiling must be between {abs(rpm):g} and {limits[1]:g} RPM."
-            elif effective_mode(action, rpm) == "position" and ceiling >= POSITION_BOUNDARY_RPM:
+            elif boundary is not None and effective_mode(action, rpm, boundary) == "position" and ceiling >= boundary:
                 valid_rpm = False
-                live_issue = f"Position live ceiling must be below {POSITION_BOUNDARY_RPM:g} RPM."
+                live_issue = f"Position live ceiling must be below {boundary:g} RPM."
         self.check_button.configure(state="disabled" if busy else "normal")
         self.clear_button.configure(state="normal" if idle and not busy else "disabled")
         self.cal_button.configure(state="normal" if cal_possible and not busy else "disabled",
@@ -433,8 +440,8 @@ class BenchApp:
         self.mode_picker.configure(state="disabled" if busy else "readonly")
         self.rpm_input.configure(state="disabled" if busy or monitor else "normal")
         self.tune_button.configure(state="normal" if not busy and not monitor and
-                                   (action != "auto" or math.isfinite(rpm)) else "disabled",
-                                   text="Tune parameters · draft" if (self.selected, effective_mode(action, rpm))
+                                   (action != "auto" or (boundary is not None and math.isfinite(rpm))) else "disabled",
+                                   text="Tune parameters · draft" if (self.selected, self.routed_mode(action, rpm))
                                    in self.drafts else "Tune parameters")
         self.pso_button.configure(state="normal" if not busy and self.selected == 0 else "disabled")
         if self.pso:
@@ -499,14 +506,14 @@ class BenchApp:
         elif not valid_rpm:
             detail = live_issue or rpm_help or "The target is outside the allowed range."
         else:
-            detail = issue or (f"{effective_mode(action, rpm).capitalize()} · {rpm_help}" if action == "auto" else rpm_help)
+            detail = issue or (f"{self.routed_mode(action, rpm).capitalize()} · {rpm_help}" if action == "auto" else rpm_help)
         self.detail.set(detail)
         if self.editor:
             mismatch = not self.editor_matches_selection()
             self.editor.busy(busy, mismatch)
             if mismatch and not busy and self.editor.snapshot:
-                if monitor:
-                    self.editor.status.set("Select a motor test mode to edit tuning.")
+                if monitor or (action == "auto" and boundary is None):
+                    self.editor.status.set("Select a motor test mode with valid settings to edit tuning.")
                 elif self.editor.dirty():
                     self.editor.status.set("Axis or mode changed. Reload parameters for the selected profile.")
                 elif self.editor_reload is None:
@@ -588,9 +595,14 @@ class BenchApp:
         options = {}
         key = None
         if rpm is not None:
+            if action == "auto":
+                boundary = self.position_boundary()
+                if boundary is None:
+                    return
+                options["position_below_rpm"] = boundary
             if not math.isfinite(rpm):
                 return
-            key = (self.selected, effective_mode(action, rpm))
+            key = (self.selected, self.routed_mode(action, rpm))
             if key in self.drafts:
                 options["draft"] = self.drafts[key]
             if self.allow_live.get():
@@ -602,7 +614,7 @@ class BenchApp:
             self.run_logged = False
             self.reported_stop = False
             self.live_run = "ceiling" in options
-            self.live_mode = effective_mode(action, rpm) if rpm is not None else ""
+            self.live_mode = self.routed_mode(action, rpm) if rpm is not None else ""
             self.used_draft = key if "draft" in options else None
             self.rpm_pending = None
             self.last_request = rpm if self.live_run else math.nan
@@ -644,6 +656,10 @@ class BenchApp:
         axis = self.status["axes"][self.selected]
         if axis["motion_issue"]:
             return axis["motion_issue"]
+        if axis.get("teleop_issue"):
+            return axis["teleop_issue"]
+        if mode == "Control" and axis.get("control_issue"):
+            return axis["control_issue"]
         if any(axis["faults"].values()) or (mode != "Velocity" and any(self.status["axes"][1]["faults"].values())):
             return "Clear drive faults first."
         if not axis["rpm_range"]:
@@ -657,11 +673,12 @@ class BenchApp:
     def sync_teleop(self):
         if self.process is None and self.status:
             limits = self.status["axes"][self.selected]["rpm_range"]
-            if limits:
-                default = min(limits[1], max(limits[0], 50.0))
+            settings = self.teleop_settings()
+            if limits and settings:
+                default = min(limits[1], max(limits[0], settings["default_ceiling_rpm"]))
                 if default != self.teleop_default:
                     previous, self.teleop_default = self.teleop_default, default
-                    if number(self.teleop_ceiling.get()) == previous:
+                    if not self.teleop_ceiling.get().strip() or number(self.teleop_ceiling.get()) == previous:
                         self.teleop_ceiling.set(f"{default:g}")
         busy = self.process is not None
         issue = self.teleop_issue() if not busy else ""
@@ -690,7 +707,7 @@ class BenchApp:
         elif self.reviewing_stop and state == "stopping":
             text = "Verifying IDLE…"
         elif not busy and not issue and self.mode.get() == "Control":
-            mode = effective_mode("auto", number(self.teleop_ceiling.get())).capitalize()
+            mode = self.routed_mode("auto", number(self.teleop_ceiling.get())).capitalize()
             text = f"{mode} · ↑/↓ to drive · Space twice brakes"
         else:
             text = "Another operation is active." if busy else issue or "↑/↓ changes speed · Space twice brakes"
@@ -703,9 +720,15 @@ class BenchApp:
             return
         ceiling = number(self.teleop_ceiling.get())
         self.teleop_state = ("holding", "")
-        if not self.launch("teleop", options={"mode": self.mode.get().lower(), "ceiling": ceiling}):
+        settings = self.teleop_settings()
+        if settings is None:
             return
-        self.teleop_keys.prepare()
+        options = {"mode": self.mode.get().lower(), "ceiling": ceiling, "double_tap_s": settings["double_tap_s"]}
+        if options["mode"] == "control":
+            options["position_below_rpm"] = self.position_boundary()
+        if not self.launch("teleop", options=options):
+            return
+        self.teleop_keys.prepare(settings["double_tap_s"])
         self.run_logged = self.reported_stop = self.live_run = False
         self.used_draft = None
         self.rpm_pending = None
@@ -729,14 +752,15 @@ class BenchApp:
         if self.editor:
             self.close_editor()
             return
-        if self.process is not None or self.mode.get() == "Encoder":
+        mode = self.selected_tuning_mode()
+        if self.process is not None or mode in ("auto", "encoder"):
             return
         self.close_pso()
         self.editor = TuningEditor(self.panes, self.stage_tuning, self.save_tuning, self.reload_tuning,
                                    self.close_editor)
         self.panes.add(self.editor.window, before=self.plot, width=255, minsize=218, stretch="never")
         self.editor.style(self.palette)
-        if not self.launch("tuning", options={"mode": self.selected_tuning_mode()}):
+        if not self.launch("tuning", options={"mode": mode}):
             self.close_editor()
 
     def open_pso(self):
@@ -814,8 +838,32 @@ class BenchApp:
             self.editor.window.destroy()
             self.editor = None
 
+    def position_boundary(self):
+        if self.status is not None:
+            return self.status["axes"][self.selected].get("position_below_rpm", LEGACY_POSITION_BOUNDARY_RPM)
+        if self.selected != 0:
+            return None
+        if self.workspace != WORKSPACE:
+            return LEGACY_POSITION_BOUNDARY_RPM
+        try:
+            return mode_settings(load_config(), "control")["position_below_rpm"]
+        except (OSError, ValueError):
+            return None
+
+    def teleop_settings(self):
+        if self.status is None:
+            return None
+        return self.status["axes"][self.selected].get("teleop", LEGACY_TELEOP)
+
+    def routed_mode(self, action, rpm):
+        if action == "auto":
+            boundary = self.position_boundary()
+            if boundary is not None:
+                return effective_mode(action, rpm, boundary)
+        return action
+
     def selected_tuning_mode(self):
-        return effective_mode(MODES[self.mode.get()], number(self.rpm.get()))
+        return self.routed_mode(MODES[self.mode.get()], number(self.rpm.get()))
 
     def editor_matches_selection(self):
         snapshot = self.editor.snapshot if self.editor else None
@@ -997,10 +1045,13 @@ class BenchApp:
             ("live_ceiling_rpm", "Live ceiling", " RPM"),
             ("software_limit_rpm", "Software speed check", " RPM"),
             ("firmware_torque_limit_nm", "Firmware torque cap", " N·m"),
-            ("torque_limit_nm", "Trial torque cap", " N·m"),
+            ("requested_torque_limit_nm", "Requested torque cap", " N·m"),
         )
         items = [f"{label} {settings[key]:g}{unit}" for key, label, unit in display_fields
                  if settings.get(key) is not None]
+        if "requested_torque_limit_nm" not in settings and "torque_limit_nm" in settings:
+            label = "Requested torque cap" if "firmware_torque_limit_nm" in settings else "Trial torque cap"
+            items.append(f"{label} {settings['torque_limit_nm']:g} N·m")
         current = self.trial.metadata["config"]["hardware"].get("current_lim")
         if current is not None:
             items.append(f"Motor current limit {current:g} A")

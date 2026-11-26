@@ -12,13 +12,8 @@ import tty
 from contextlib import ExitStack, contextmanager
 
 from . import control_m0, torque_m0, vel_m0
-from .live import LiveRPM, TELEOP_DOUBLE_TAP_S
-from .motor_core import confirm_motion, load_config
-
-KEY_BURST_GAP_S = 0.75
-REPEAT_INTERVAL_S = 0.03
-BRAKE_TIMEOUT_S = 3.0
-BRAKE_SETTLE_S = 0.15
+from .live import LiveRPM
+from .motor_core import confirm_motion, load_config, mode_settings
 
 ARROWS = {
     b"\x1b[A": "forward", b"\x1bOA": "forward",
@@ -27,8 +22,9 @@ ARROWS = {
 
 
 class TerminalKeyboard:
-    def __init__(self, fd):
+    def __init__(self, fd, settings):
         self.fd = fd
+        self.settings = settings
         self.escape = b""
         self.last_space = -math.inf
         self.first_space = None
@@ -78,10 +74,10 @@ class TerminalKeyboard:
                     events.append(event)
             elif key == ord(" "):
                 # shortcut: repeat and taps share bytes, use release events if repeat timing changes.
-                if now - self.last_space >= KEY_BURST_GAP_S:
+                if now - self.last_space >= self.settings["key_burst_gap_s"]:
                     self.first_space = now
                 elif self.first_space is not None:
-                    if now - self.first_space <= TELEOP_DOUBLE_TAP_S:
+                    if now - self.first_space <= self.settings["double_tap_s"]:
                         events.append("brake")
                     self.first_space = None
                 self.last_space = now
@@ -91,6 +87,7 @@ class TerminalKeyboard:
 class TeleopRPM(LiveRPM):
     def __init__(self, ceiling, cfg, *, action, read_events, notify=None):
         super().__init__(ceiling, ceiling, cfg, action=action, take_request=None, emit=None)
+        self.settings = mode_settings(cfg, "teleop")
         self.start_rpm = self.requested = self.target = 0.0
         self.direction = 0
         self.read_events = read_events
@@ -133,7 +130,7 @@ class TeleopRPM(LiveRPM):
             self.requested = self.target = 0.0
             self.sequence += 1
             self.braking = self.rearm = True
-            self.brake_deadline = now + BRAKE_TIMEOUT_S
+            self.brake_deadline = now + self.settings["brake_timeout_s"]
             self.still_since = None
             self.last_arrow = now
         arrows = [event for event in events if event in ("forward", "reverse")]
@@ -146,7 +143,7 @@ class TeleopRPM(LiveRPM):
                 self.still_since = None
             elif self.still_since is None:
                 self.still_since = now
-            elif now - self.still_since >= BRAKE_SETTLE_S:
+            elif now - self.still_since >= self.settings["brake_settle_s"]:
                 self.braking = False
                 self.brake_guard = 0.0
                 self.direction = 0
@@ -154,7 +151,7 @@ class TeleopRPM(LiveRPM):
             return 0.0
 
         if arrows:
-            fresh = now - self.last_arrow >= KEY_BURST_GAP_S
+            fresh = now - self.last_arrow >= self.settings["key_burst_gap_s"]
             self.last_arrow = now
             if self.rearm and not fresh:
                 return 0.0
@@ -167,8 +164,9 @@ class TeleopRPM(LiveRPM):
                     self.held_since = now
                     step = self.minimum
                 else:
-                    progress = min(1.0, now - self.held_since)
-                    step = (0.25 + 0.75 * progress) * ramp_per_second * REPEAT_INTERVAL_S
+                    progress = min(1.0, (now - self.held_since) / self.settings["acceleration_hold_s"])
+                    initial = self.settings["initial_repeat_fraction"]
+                    step = (initial + (1 - initial) * progress) * ramp_per_second * self.settings["repeat_interval_s"]
                 speed = 0.0 if new_direction else abs(self.requested)
                 self.requested = sign * min(self.ceiling, speed + step)
                 self.arrow = arrow
@@ -190,7 +188,7 @@ def run_teleop(cfg, *, read_events, mode="velocity", ceiling_rpm=None, dev=None,
     minimum = limits["min_command_rpm"]
     maximum = limits["max_command_rpm"]
     if ceiling_rpm is None:
-        ceiling_rpm = min(maximum, max(minimum, 50.0))
+        ceiling_rpm = min(maximum, max(minimum, mode_settings(cfg, "teleop")["default_ceiling_rpm"]))
     # Control selects a runner from the ceiling because every session starts at zero.
     live = TeleopRPM(ceiling_rpm, cfg, action="auto" if mode == "control" else mode,
                      read_events=read_events, notify=notify)
@@ -207,14 +205,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--axis", type=int, choices=(0, 1), default=0)
     parser.add_argument("--mode", choices=("velocity", "control", "torque"), default="velocity")
-    parser.add_argument("--max-rpm", type=float, help="approved speed ceiling (default 50 RPM)")
+    parser.add_argument("--max-rpm", type=float, help="approved speed ceiling (default from motor_config.json)")
     args = parser.parse_args()
     if not sys.stdin.isatty():
         parser.error("Teleop requires interactive terminal input")
     if args.axis != 0 and args.mode != "velocity":
         parser.error("Control and Torque teleop require M0")
     cfg = load_config(args.axis)
-    keyboard = TerminalKeyboard(sys.stdin.fileno())
+    keyboard = TerminalKeyboard(sys.stdin.fileno(), mode_settings(cfg, "teleop"))
     starting = True
 
     with ExitStack() as stack:

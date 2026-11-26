@@ -1,7 +1,7 @@
 {
   "_instructions": [
     "Use --axis 0 (default) or --axis 1. Repeat incremental encoder calibration after each boot.",
-    "For M0 SPI, set encoder_mode to ams_spi and spi_cs_gpio to the GPIO wired to CSn. hardware.cpr is the A/B resolution.",
+    "For M0 SPI, set encoder_mode to ams_spi and spi_cs_gpio to the GPIO wired to CSn.",
     "Calibration can turn the shaft. Keep the motor unloaded and guarded.",
     "M1 starts disabled. Verify wiring and fill in the required M1 settings before setting hardware_verified true.",
     "See README.md for units and optional null values. Shared DC-bus settings are in board.",
@@ -13,7 +13,10 @@
     "idle_poll_s": 0.04,
     "closed_loop_timeout_s": 1.5,
     "closed_loop_poll_s": 0.03,
-    "display_every_s": 0.2
+    "display_every_s": 0.2,
+    "control_primary_hz": 40.0,
+    "control_fallback_hz": 30.0,
+    "control_admission_s": 2.0
   },
   "_references": {
     "commands": "https://github.com/odriverobotics/ODrive/blob/fw-v0.5.1/docs/commands.md",
@@ -32,16 +35,10 @@
   },
   "axes": {
     "m0": {
+      "hardware_verified": true,
+      "encoder_present": true,
       "encoder_mode": "ams_spi",
       "spi_cs_gpio": 8,
-      "torque": {
-        "torque_limit_nm": 1.0,
-        "kp": 0.02,
-        "ki": 0.2,
-        "slew_rate_nm_per_s": 1.0,
-        "firmware_limiter_gain": 0.4,
-        "overspeed_ratio": 2.0
-      },
       "hardware": {
         "motor_kv": 140.0,
         "torque_constant": null,
@@ -57,9 +54,62 @@
         "torque_lim": null,
         "enable_phase_interpolation": true
       },
+      "calibration": {
+        "motor_timeout_s": 15.0,
+        "encoder_timeout_s": 20.0,
+        "poll_seconds": 0.05,
+        "max_phase_resistance_ohm": 100.0,
+        "max_phase_inductance_h": 1.0,
+        "settle_timeout_s": 5.0,
+        "settle_hold_s": 0.5,
+        "reboot_wait_s": 0.5,
+        "spi_turn_tolerance": 0.01
+      },
+      "safety": {
+        "supply_min_v": 22.0,
+        "supply_max_v": 25.5,
+        "operating_min_v": 21.0,
+        "operating_max_v": 27.5,
+        "watchdog_timeout": 1.5,
+        "max_allowed_current_limit_a": 40.0,
+        "stationary_max_rpm": 3.0,
+        "brake_match_tolerance_ohm": 0.1,
+        "overvoltage_match_tolerance_v": 0.6,
+        "current_match_tolerance_a": 0.02,
+        "torque_constant_match_tolerance_nm_a": 0.003,
+        "bandwidth_match_tolerance": 0.01,
+        "overspeed_hold_s": 0.15,
+        "stall_hold_s": 0.5,
+        "stall_activation_rpm": 20.0,
+        "stall_activation_fraction": 0.9,
+        "stall_progress_fraction": 0.25
+      },
+      "controller": {
+        "inertia": null,
+        "input_filter_bandwidth": null,
+        "enable_gain_scheduling": null,
+        "gain_scheduling_width": null,
+        "enable_vel_limit": true,
+        "enable_overspeed_error": true,
+        "enable_current_mode_vel_limit": true
+      },
+      "control": {
+        "position_below_rpm": 200.0
+      },
+      "position": {
+        "pos_gain": 10.0,
+        "vel_gain": 0.2,
+        "vel_integrator_gain": 0.0,
+        "vel_ramp_rate": 0.1,
+        "overspeed_ratio": 2.0,
+        "torque_limit_nm": 2.0,
+        "max_lead_turns": 0.05,
+        "following_limit_turns": 0.075,
+        "no_progress_s": 0.5,
+        "watchdog_timeout_s": 0.15
+      },
       "velocity": {
         "vel_gain": 0.05,
-        "position_vel_gain": 0.2,
         "vel_integrator_gain": 0.25,
         "max_command_rpm": 2200.0,
         "vel_ramp_rate": 0.1,
@@ -74,56 +124,61 @@
         "software_target_factor": 1.2,
         "software_headroom_rpm": 10.0,
         "sample_seconds": 0.07,
-        "count_min_interval_s": 0.012
+        "count_min_interval_s": 0.012,
+        "software_hard_limit_factor": 1.25
       },
-      "safety": {
-        "supply_min_v": 22.0,
-        "supply_max_v": 25.5,
-        "operating_min_v": 21.0,
-        "operating_max_v": 27.5,
-        "watchdog_timeout": 1.5,
-        "max_allowed_current_limit_a": 40.0,
-        "stationary_max_rpm": 3.0,
-        "brake_match_tolerance_ohm": 0.1,
-        "overvoltage_match_tolerance_v": 0.6,
-        "current_match_tolerance_a": 0.02,
-        "torque_constant_match_tolerance_nm_a": 0.003,
-        "bandwidth_match_tolerance": 0.01
+      "torque": {
+        "torque_limit_nm": 2.0,
+        "kp": 0.02,
+        "ki": 0.05,
+        "slew_rate_nm_per_s": 1.0,
+        "firmware_limiter_gain": 0.4,
+        "overspeed_ratio": 2.0,
+        "vel_ramp_rate": 0.1,
+        "fast_vel_ramp_rate": 10.0,
+        "fast_ramp_above_rpm": 199.0,
+        "watchdog_timeout_s": 0.15,
+        "torque_ramp_rate": null
       },
-      "calibration": {
-        "motor_timeout_s": 15.0,
-        "encoder_timeout_s": 20.0,
-        "poll_seconds": 0.05,
-        "max_phase_resistance_ohm": 100.0,
-        "max_phase_inductance_h": 1.0,
-        "settle_timeout_s": 5.0,
-        "settle_hold_s": 0.5
-      },
-      "hardware_verified": true,
-      "encoder_present": true,
       "sensorless": {
         "verified": true,
         "vel_gain": 0.01,
-        "vel_integrator_gain": 0.05
-      },
-      "controller": {
-        "pos_gain": 10.0,
-        "inertia": null,
-        "input_filter_bandwidth": null,
-        "enable_gain_scheduling": null,
-        "gain_scheduling_width": null,
-        "enable_vel_limit": true,
-        "enable_overspeed_error": true,
-        "enable_current_mode_vel_limit": true,
-        "torque_ramp_rate": null
+        "vel_integrator_gain": 0.05,
+        "min_command_rpm": 550.0,
+        "max_command_rpm": 800.0,
+        "handoff_rpm": 550.0,
+        "startup_current_a": 3.0,
+        "startup_current_fraction": 0.5,
+        "ramp_time_s": 0.4,
+        "ramp_distance_rad": 3.141592653589793,
+        "acceleration_time_s": 2.0,
+        "startup_timeout_s": 4.0,
+        "handoff_tolerance_rpm": 6.0,
+        "stall_min_rpm": 275.0,
+        "diagnostic_seconds": 5.0
       },
       "anticogging": {
         "anticogging_enabled": false,
         "calib_pos_threshold": null,
         "calib_vel_threshold": null
+      },
+      "teleop": {
+        "default_ceiling_rpm": 50.0,
+        "double_tap_s": 0.3,
+        "brake_timeout_s": 3.0,
+        "brake_settle_s": 0.15,
+        "key_burst_gap_s": 0.75,
+        "repeat_interval_s": 0.03,
+        "acceleration_hold_s": 1.0,
+        "initial_repeat_fraction": 0.25,
+        "arrow_max_age_s": 0.25
       }
     },
     "m1": {
+      "hardware_verified": false,
+      "encoder_present": false,
+      "encoder_mode": null,
+      "spi_cs_gpio": null,
       "hardware": {
         "motor_kv": null,
         "pole_pairs": null,
@@ -136,7 +191,62 @@
         "resistance_calib_max_voltage": null,
         "current_control_bandwidth": null,
         "torque_lim": null,
-        "enable_phase_interpolation": null
+        "enable_phase_interpolation": null,
+        "torque_constant": null
+      },
+      "calibration": {
+        "motor_timeout_s": null,
+        "encoder_timeout_s": null,
+        "poll_seconds": null,
+        "max_phase_resistance_ohm": null,
+        "max_phase_inductance_h": null,
+        "settle_timeout_s": null,
+        "settle_hold_s": null,
+        "reboot_wait_s": null,
+        "spi_turn_tolerance": null
+      },
+      "safety": {
+        "supply_min_v": null,
+        "supply_max_v": null,
+        "operating_min_v": null,
+        "operating_max_v": null,
+        "watchdog_timeout": null,
+        "max_allowed_current_limit_a": null,
+        "stationary_max_rpm": null,
+        "brake_match_tolerance_ohm": null,
+        "overvoltage_match_tolerance_v": null,
+        "current_match_tolerance_a": null,
+        "torque_constant_match_tolerance_nm_a": null,
+        "bandwidth_match_tolerance": null,
+        "overspeed_hold_s": null,
+        "stall_hold_s": null,
+        "stall_activation_rpm": null,
+        "stall_activation_fraction": null,
+        "stall_progress_fraction": null
+      },
+      "controller": {
+        "inertia": null,
+        "input_filter_bandwidth": null,
+        "enable_gain_scheduling": null,
+        "gain_scheduling_width": null,
+        "enable_vel_limit": true,
+        "enable_overspeed_error": true,
+        "enable_current_mode_vel_limit": true
+      },
+      "control": {
+        "position_below_rpm": null
+      },
+      "position": {
+        "pos_gain": null,
+        "vel_gain": null,
+        "vel_integrator_gain": null,
+        "vel_ramp_rate": null,
+        "overspeed_ratio": null,
+        "torque_limit_nm": null,
+        "max_lead_turns": null,
+        "following_limit_turns": null,
+        "no_progress_s": null,
+        "watchdog_timeout_s": null
       },
       "velocity": {
         "vel_gain": null,
@@ -154,53 +264,54 @@
         "software_target_factor": null,
         "software_headroom_rpm": null,
         "sample_seconds": null,
-        "count_min_interval_s": null
+        "count_min_interval_s": null,
+        "software_hard_limit_factor": null
       },
-      "safety": {
-        "supply_min_v": null,
-        "supply_max_v": null,
-        "operating_min_v": null,
-        "operating_max_v": null,
-        "watchdog_timeout": null,
-        "max_allowed_current_limit_a": null,
-        "stationary_max_rpm": null,
-        "brake_match_tolerance_ohm": null,
-        "overvoltage_match_tolerance_v": null,
-        "current_match_tolerance_a": null,
-        "torque_constant_match_tolerance_nm_a": null,
-        "bandwidth_match_tolerance": null
+      "torque": {
+        "torque_limit_nm": null,
+        "kp": null,
+        "ki": null,
+        "slew_rate_nm_per_s": null,
+        "firmware_limiter_gain": null,
+        "overspeed_ratio": null,
+        "vel_ramp_rate": null,
+        "fast_vel_ramp_rate": null,
+        "fast_ramp_above_rpm": null,
+        "watchdog_timeout_s": null,
+        "torque_ramp_rate": null
       },
-      "calibration": {
-        "motor_timeout_s": null,
-        "encoder_timeout_s": null,
-        "poll_seconds": null,
-        "max_phase_resistance_ohm": null,
-        "max_phase_inductance_h": null,
-        "settle_timeout_s": null,
-        "settle_hold_s": null
-      },
-      "hardware_verified": false,
-      "encoder_present": false,
       "sensorless": {
         "verified": false,
         "vel_gain": null,
-        "vel_integrator_gain": null
-      },
-      "controller": {
-        "pos_gain": null,
-        "inertia": null,
-        "input_filter_bandwidth": null,
-        "enable_gain_scheduling": null,
-        "gain_scheduling_width": null,
-        "enable_vel_limit": true,
-        "enable_overspeed_error": true,
-        "enable_current_mode_vel_limit": true,
-        "torque_ramp_rate": null
+        "vel_integrator_gain": null,
+        "min_command_rpm": null,
+        "max_command_rpm": null,
+        "handoff_rpm": null,
+        "startup_current_a": null,
+        "startup_current_fraction": null,
+        "ramp_time_s": null,
+        "ramp_distance_rad": null,
+        "acceleration_time_s": null,
+        "startup_timeout_s": null,
+        "handoff_tolerance_rpm": null,
+        "stall_min_rpm": null,
+        "diagnostic_seconds": null
       },
       "anticogging": {
         "anticogging_enabled": false,
         "calib_pos_threshold": null,
         "calib_vel_threshold": null
+      },
+      "teleop": {
+        "default_ceiling_rpm": null,
+        "double_tap_s": null,
+        "brake_timeout_s": null,
+        "brake_settle_s": null,
+        "key_burst_gap_s": null,
+        "repeat_interval_s": null,
+        "acceleration_hold_s": null,
+        "initial_repeat_fraction": null,
+        "arrow_max_age_s": null
       }
     }
   }

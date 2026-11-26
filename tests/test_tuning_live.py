@@ -12,9 +12,10 @@ from motor.live import LiveRPM
 class LiveTargetTest(unittest.TestCase):
     def test_auto_mode_boundary_invalid_targets_and_unsettled_reversal(self):
         cfg = core.load_config()
-        with self.assertRaisesRegex(ValueError, "below 200"):
-            LiveRPM(199, 200, cfg, action="auto", take_request=Mock(), emit=Mock())
-        for start, cap, invalid in ((30, 199, 200), (220, 250, 199)):
+        cfg["control"]["position_below_rpm"] = 120
+        with self.assertRaisesRegex(ValueError, "below 120"):
+            LiveRPM(-119, 120, cfg, action="auto", take_request=Mock(), emit=Mock())
+        for start, cap, invalid in ((30, 119, 120), (-120, 150, -119)):
             with self.subTest(start=start):
                 emit = Mock()
                 commands = [(1, invalid), (2, float("nan")), (3, -start)]
@@ -50,6 +51,17 @@ class TuningSaveTest(unittest.TestCase):
         expected["axes"]["m0"]["velocity"]["vel_gain"] = 0.12
         self.assertEqual(json.loads(self.path.read_bytes()), expected)
         self.assertNotEqual(saved["revision"], self.draft["revision"])
+
+    def test_position_draft_and_save_keep_other_profiles_intact(self):
+        saved = tuning.snapshot(0, "position")
+        draft = {"revision": saved["revision"], "edits": {"position.torque_limit_nm": 0.18}}
+        self.assertEqual(tuning.draft_config(0, "position", draft)["position"]["torque_limit_nm"], 0.18)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        saved = tuning.save(0, "position", draft)
+        self.assertEqual(dict((key, value) for key, _, value in saved["fields"])["position.torque_limit_nm"], 0.18)
+        expected = json.loads(self.original)
+        expected["axes"]["m0"]["position"]["torque_limit_nm"] = 0.18
+        self.assertEqual(json.loads(self.path.read_bytes()), expected)
 
     def test_stale_invalid_interrupted_and_busy_saves_keep_file(self):
         for edits in ({"velocity.vel_ramp_rate": -2}, {"hardware.current_lim": 99}):

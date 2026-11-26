@@ -29,7 +29,6 @@ ACTIONS = {
     "torque": torque_m0.run,
 }
 HEARTBEAT_TIMEOUT = 2.0
-TELEOP_ARROW_MAX_AGE = 0.25
 PSO_ACTIONS = ("pso_info", "pso_analyze", "pso_reference", "pso_validate")
 
 
@@ -52,6 +51,10 @@ def drive_status():
                 "calibration_issue": "",
                 "motion_issue": "",
                 "rpm_range": None,
+                "position_below_rpm": None,
+                "teleop": None,
+                "control_issue": "",
+                "teleop_issue": "",
             }
             try:
                 settings = core.load_config(index)
@@ -62,6 +65,16 @@ def drive_status():
             info["encoder_mode"] = settings.get("encoder_mode")
             velocity = settings["velocity"]
             info["rpm_range"] = (velocity["min_command_rpm"], velocity["max_command_rpm"])
+            if index == 0:
+                try:
+                    info["position_below_rpm"] = core.mode_settings(settings, "control")["position_below_rpm"]
+                except ValueError as exc:
+                    info["control_issue"] = str(exc)
+            try:
+                teleop = core.mode_settings(settings, "teleop")
+                info["teleop"] = {key: teleop[key] for key in ("default_ceiling_rpm", "double_tap_s")}
+            except ValueError as exc:
+                info["teleop_issue"] = str(exc)
             try:
                 if not idle:
                     raise RuntimeError("Both axes must be IDLE.")
@@ -169,7 +182,7 @@ class Operator:
                 stamped, event = self.teleop_events.get_nowait()
             except Empty:
                 break
-            if event == "brake" or now - stamped <= TELEOP_ARROW_MAX_AGE:
+            if event == "brake" or now - stamped <= self.teleop_arrow_max_age_s:
                 events.append(event)
         self.check_cancel()
         return ("brake",) if "brake" in events else events
@@ -291,7 +304,7 @@ def perform_pso(action, rpm, operator, options):
         return trial
 
     if action == "pso_reference":
-        reference = pso.reference_pair(mode, rpm, options.get("gains", baseline), baseline=baseline)
+        reference = pso.reference_pair(mode, rpm, options.get("gains", baseline), cfg=cfg, baseline=baseline)
         if mode == "velocity" and abs(rpm) in pso.HIGH_SPEEDS:
             guarded_speed = int(rpm)
         capture(mode, rpm, pso.make_draft(mode, revision, reference))
@@ -359,8 +372,17 @@ def perform(action, axis, rpm, operator, options=None):
     if action in ("auto", "torque") and axis != 0:
         raise ValueError("Control and Torque tests require M0.")
     draft = options.get("draft")
-    cfg = (tuning.draft_config(axis, effective_mode(action, rpm), draft) if draft and action in ACTIONS
-           else core.load_config(axis, read_only=action in ("clear", "encoder")))
+    cfg = core.load_config(axis, read_only=action in ("clear", "encoder"))
+    if action == "auto" or (action == "teleop" and options["mode"] == "control"):
+        boundary = core.mode_settings(cfg, "control")["position_below_rpm"]
+        if options.get("position_below_rpm", boundary) != boundary:
+            raise ValueError("The Control boundary changed. Check drive and review the selected mode.")
+    else:
+        boundary = None
+    if draft and action in ACTIONS:
+        cfg = tuning.draft_config(axis, effective_mode(action, rpm, boundary), draft)
+        if action == "auto" and core.mode_settings(cfg, "control")["position_below_rpm"] != boundary:
+            raise ValueError("The Control boundary changed. Check drive and review the selected mode.")
     operator.check_cancel()
     if action == "clear":
         calibrate_m0.clear_errors(cfg)
@@ -370,6 +392,10 @@ def perform(action, axis, rpm, operator, options=None):
         return
     interaction = {"confirm": operator.confirm, "check_cancel": operator.check_cancel}
     if action == "teleop":
+        settings = core.mode_settings(cfg, "teleop")
+        if options.get("double_tap_s", settings["double_tap_s"]) != settings["double_tap_s"]:
+            raise ValueError("The Teleop brake tap timing changed. Check drive before starting Teleop.")
+        operator.teleop_arrow_max_age_s = settings["arrow_max_age_s"]
         teleop_motor.run_teleop(cfg, mode=options["mode"], ceiling_rpm=options["ceiling"],
                                 read_events=operator.take_teleop, notify=operator.notify, **interaction)
         return

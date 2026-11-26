@@ -19,11 +19,17 @@ from odrive.enums import ENCODER_MODE_INCREMENTAL, ENCODER_MODE_SPI_ABS_AMS
 from odrive.enums import MOTOR_ERROR_CURRENT_LIMIT_VIOLATION as CURRENT_LIMIT
 from pso import pso_m0
 from pso.pso_m0 import Selection, apply_result, bench, compare, swarm
-from pso.pso_model import (FIRMWARE_PERIOD, Faults, Lag, Metrics, Model, Setup, Trial, encoder_tick,
+from pso.pso_model import (FIRMWARE_PERIOD, Faults, Lag, Metrics, Model, Trial, encoder_tick,
                            fit_lag, interval_speed_changes, measure, one_step_rpm, position_timing, read_trial, read_waveform,
                            reconstruct_torque, recorder_interval_torque, setup_for, simulate, velocity_setup)
 from pso.recorder import CHANNELS, RecorderTrace, read_recorder
 from ui import worker
+
+
+def fixture_setup(rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, *, encoder_bandwidth=0.0):
+    profile = setup_for(motor_core.load_config(), rpm, period, cap)
+    return profile._replace(ramp=ramp, ceiling=ceiling, trip=trip, cpr=cpr, limiter=limiter,
+                            slew=slew, torque_ramp=torque_ramp, encoder_bandwidth=encoder_bandwidth)
 
 
 def example(setup, gains, metrics=Metrics(10, 10, 3, 1), *, number=0, faults=None):
@@ -281,8 +287,8 @@ class PsoTest(unittest.TestCase):
         metadata = {
             "control_period_s": setup.period, "torque_limit_nm": setup.cap, "ramp_rpm_per_s": setup.ramp * 60,
             "firmware_limit_rpm": setup.ceiling * 60, "firmware_overspeed_rpm": setup.trip * 60,
-            "vel_integrator_gain": 0, "max_lead_turns": control_m0.LEAD_TURNS,
-            "following_limit_turns": control_m0.FOLLOWING_LIMIT_TURNS, "no_progress_s": control_m0.NO_PROGRESS_S,
+            "vel_integrator_gain": 0, "max_lead_turns": setup.position.max_lead_turns,
+            "following_limit_turns": setup.position.following_limit_turns, "no_progress_s": setup.position.no_progress_s,
             "input_mode": "PASSTHROUGH", "position_gain": 8, "vel_gain": 0.2, "torque_constant_nm_per_a": 0.06,
         }
         errors = dict.fromkeys(m0_display.ERROR_KEYS, 0)
@@ -298,8 +304,11 @@ class PsoTest(unittest.TestCase):
                 for t, count in ((0.025, 25), (0.05, 50))]
         with TemporaryDirectory() as folder:
             path = Path(folder) / "m0_position.csv"
+            old = {key: value for key, value in cfg.items() if key not in ("control", "position")}
+            start["config_json"] = json.dumps({"config": old, "trial": metadata})
             for kind in ("legacy", "timestamped", "invalid"):
                 if kind == "timestamped":
+                    start["config_json"] = json.dumps({"config": cfg, "trial": metadata})
                     rows[0].update(zip(control_m0.POSITION_INITIAL_FIELDS, (0, 0, 0.001, 0.02, 0.002), strict=True))
                     for row in rows:
                         t = row["elapsed_s"]
@@ -317,6 +326,12 @@ class PsoTest(unittest.TestCase):
                     self.assertTrue(trial.clean, trial.waveform_issue)
                     self.assertIsNone(trial.position_initial)
                     self.assertIsNotNone(trial.position_timing)
+                    changed = {**cfg, "position": {**cfg["position"], "torque_limit_nm": 0.15}}
+                    with self.assertRaisesRegex(ValueError, "fresh reference"):
+                        read_trial(path, "position", changed)
+                    changed["position"]["vel_integrator_gain"] = 0.01
+                    with self.assertRaisesRegex(ValueError, r"axes.m0.position.vel_integrator_gain"):
+                        pso_m0.load_trials("position", changed, logs_dir=Path(folder))
                 elif kind == "timestamped":
                     self.assertTrue(trial.clean, trial.waveform_issue)
                     self.assertEqual(trial.position_initial, (0, 0, 0.001, 0.02, 0.002))
@@ -334,8 +349,8 @@ class PsoTest(unittest.TestCase):
         settings = dict(control_period_s=setup.period, torque_limit_nm=setup.cap,
                         ramp_rpm_per_s=setup.ramp * 60, firmware_limit_rpm=setup.ceiling * 60,
                         firmware_overspeed_rpm=setup.trip * 60, vel_integrator_gain=0,
-                        max_lead_turns=control_m0.LEAD_TURNS, following_limit_turns=control_m0.FOLLOWING_LIMIT_TURNS,
-                        no_progress_s=control_m0.NO_PROGRESS_S, input_mode="PASSTHROUGH",
+                        max_lead_turns=setup.position.max_lead_turns, following_limit_turns=setup.position.following_limit_turns,
+                        no_progress_s=setup.position.no_progress_s, input_mode="PASSTHROUGH",
                         position_gain=8, vel_gain=0.2, torque_constant_nm_per_a=0.06)
         errors = dict.fromkeys(m0_display.ERROR_KEYS, 0)
         header = dict(utc_time="2026-11-24T01:00:00+00:00", axis=0, target_rpm=30, control_mode="POSITION")
@@ -564,17 +579,17 @@ class PsoTest(unittest.TestCase):
                 self.assertEqual(setup_for(cfg, -rpm, 0.025, cap), forward._replace(rpm=-rpm))
 
     def test_saved_position_pair_is_inside_reference_bounds(self):
-        self.assertEqual(pso_m0.reference_pair("position", -30, (8.0, 0.30)), (8.0, 0.30))
+        self.assertEqual(pso_m0.reference_pair("position", -30, (8.0, 0.30), cfg=motor_core.load_config()), (8.0, 0.30))
 
     def test_saved_torque_pair_can_be_recorded_outside_candidate_search_bounds(self):
         baseline = (0.02, 0.2)
         with self.assertRaisesRegex(ValueError, "Gain pair must be inside"):
             pso_m0.bounded_pair("torque", baseline)
-        self.assertEqual(pso_m0.reference_pair("torque", 1000, list(baseline), baseline=baseline), baseline)
+        self.assertEqual(pso_m0.reference_pair("torque", 1000, list(baseline), cfg=motor_core.load_config(), baseline=baseline), baseline)
         with self.assertRaisesRegex(ValueError, "Gain pair must be inside"):
-            pso_m0.reference_pair("torque", 1000, (0.02, 0.21), baseline=baseline)
+            pso_m0.reference_pair("torque", 1000, (0.02, 0.21), cfg=motor_core.load_config(), baseline=baseline)
         with self.assertRaisesRegex(ValueError, "Reference RPM"):
-            pso_m0.reference_pair("torque", 2000, baseline, baseline=baseline)
+            pso_m0.reference_pair("torque", 2000, baseline, cfg=motor_core.load_config(), baseline=baseline)
 
     def test_cli_reference_preserves_the_saved_torque_pair(self):
         snapshot = tuning.snapshot(0, "torque")
@@ -670,7 +685,7 @@ class PsoTest(unittest.TestCase):
     def test_pso_ranks_bench_eligible_pairs_by_tracking_metrics(self):
         baseline = (8.0, 0.30)
         recorded = Metrics(2, 3, 4, 4)
-        trials = [example(Setup(rpm, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None), baseline, recorded)
+        trials = [example(fixture_setup(rpm, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None), baseline, recorded)
                   for rpm in (30, -30)]
         evidence = {trial.setup: [trial] for trial in trials}
         report = Mock()
@@ -758,7 +773,7 @@ class PsoTest(unittest.TestCase):
 
     def test_signed_model_and_overspeed_gate(self):
         model = Model((200.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0))
-        positive = Setup(30.0, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None)
+        positive = fixture_setup(30.0, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None)
         negative = positive._replace(rpm=-30.0)
         self.assertEqual(simulate(positive, model, (8.0, 0.15), 0.5),
                          simulate(negative, model, (8.0, 0.15), -0.5))
@@ -794,7 +809,7 @@ class PsoTest(unittest.TestCase):
         self.assertEqual(speed, 0)
 
     def test_position_host_writes_follow_feedback_and_hold_between_ticks(self):
-        setup = Setup(100, 0.025, 1000, 0.08, 2, 10, 2000, 0.4, 1, None, encoder_bandwidth=150)
+        setup = fixture_setup(100, 0.025, 1000, 0.08, 2, 10, 2000, 0.4, 1, None, encoder_bandwidth=150)
         samples = [{"loop_interval_s": "0.021", "read_span_s": "0.008"} for _ in range(3)]
         times = np.array([0.031, 0.055, 0.081])
         first, delays = position_timing(samples, times, setup.period)
@@ -810,7 +825,7 @@ class PsoTest(unittest.TestCase):
         self.assertEqual(telemetry[1][:2], (setup.cap, 0))
         self.assertAlmostEqual(telemetry[1][2], 100 / 60 * first)
         self.assertEqual(telemetry[2][:2], (setup.cap, setup.cap))
-        self.assertAlmostEqual(telemetry[2][2], control_m0.LEAD_TURNS)
+        self.assertAlmostEqual(telemetry[2][2], setup.position.max_lead_turns)
         # A firmware tick between the two host writes sees the new position and old feedforward.
         telemetry.clear()
         simulate(setup, Model(rotor), (10, 0.3), 0, timestamps=[0.025, 0.025 + FIRMWARE_PERIOD],
@@ -842,7 +857,7 @@ class PsoTest(unittest.TestCase):
         self.assertAlmostEqual(telemetry[2][3], 30)
 
     def test_firmware_position_simulation_tracks_each_signed_direction(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None, encoder_bandwidth=150)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None, encoder_bandwidth=150)
         model = Model((100, 0.1, 0.2, 0, 0, 0, 0), write_delay=0.002)
         for direction in (1, -1):
             trace = []
@@ -852,7 +867,7 @@ class PsoTest(unittest.TestCase):
             self.assertGreater(direction * np.mean(np.asarray(trace)[-40:, 2]), 25)
 
     def test_recorded_torque_drives_rotor_without_controller_or_actuator_lag(self):
-        setup = Setup(-30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None, encoder_bandwidth=150)
+        setup = fixture_setup(-30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None, encoder_bandwidth=150)
         model = Model((100, 0, 0, 0, 0, 0, 0), actuator=Lag(delay=1))
         times = np.array([0.025, 0.05, 0.075, 0.1])
         trace = []
@@ -872,7 +887,7 @@ class PsoTest(unittest.TestCase):
         self.assertEqual(waveform[-1], (-0.06, 0.0))
 
     def test_recorder_matches_native_capture_aligns_ticks_and_rejects_bad_exports(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
         time = np.arange(1, 301) / 40
         speed = np.full(len(time), 30.0)
         trial = Trial(Path("native.csv"), setup, (8, 0.15), time, speed, speed, time * 1000, np.zeros(len(time)),
@@ -933,7 +948,7 @@ class PsoTest(unittest.TestCase):
         np.testing.assert_allclose(recorder_interval_torque(np.array([0, 0.02, 0.05]), samples), [0.056])
 
     def test_synchronized_holdout_current_is_used_only_for_rotor_diagnostics(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
         time = np.arange(1, 301) / 40
         rpm = np.full(len(time), 30.0)
         trial = Trial(Path("native.csv"), setup, (8, 0.15), time, rpm, rpm, time * 1000, np.zeros(len(time)),
@@ -962,7 +977,7 @@ class PsoTest(unittest.TestCase):
         self.assertEqual(len(evidence[setup]), 2)
 
     def test_one_step_resets_recorded_state_and_predicts_count_delta(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 12000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 12000, 0.4, 1, None)
         model = Model((100, 0, 0, 0, 0, 0, 0))
         time = np.array([0.025, 0.050, 0.080])
         trial = Trial(Path("step.csv"), setup, (8, 0.15), time, np.full(3, 30), np.full(3, 500),
@@ -983,7 +998,7 @@ class PsoTest(unittest.TestCase):
         np.testing.assert_allclose(reconstruct_torque(time, torque, query), [0.0312, 0.06, 0, -0.06], atol=1e-12)
 
     def test_speed_change_uses_adjacent_count_intervals_on_irregular_timestamps(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 10000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 10000, 0.4, 1, None)
         time = np.array([0.03, 0.05, 0.08, 0.12])
         trial = Trial(Path("speed-change.csv"), setup, (8, 0.15), time, np.full(4, 30), np.zeros(4),
                       np.array([100, 148, 250, 442]), np.full(4, 0.04), "user_stop", True,
@@ -1014,7 +1029,7 @@ class PsoTest(unittest.TestCase):
             self.assertEqual("· under-resolved" in output.getvalue(), count == 4)
 
     def test_spectral_mismatch_rejects_a_holdout_with_passing_rpm_rmse(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
         time = np.arange(1, 330) * setup.period
         ref = np.full(len(time), setup.rpm)
         actual, modeled = [ref + 3 * np.sin(2 * np.pi * frequency * (time - time[0])) for frequency in (12, 8)]
@@ -1064,7 +1079,7 @@ class PsoTest(unittest.TestCase):
         np.testing.assert_allclose(pso_m0.firmware_torque_prediction(trial), torque)
 
     def test_simulator_quantizes_physical_count_interval_and_delays_applied_torque(self):
-        setup = Setup(500, 0.025, 1e4, 0.1, 10, 20, 10000, 0.4, 100.0, None)
+        setup = fixture_setup(500, 0.025, 1e4, 0.1, 10, 20, 10000, 0.4, 100.0, None)
         rotor = (4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
         times = np.array([0.02, 0.049, 0.072, 0.10])
         immediate, delayed = [], []
@@ -1080,7 +1095,7 @@ class PsoTest(unittest.TestCase):
                         sum(row[2] * interval for row, interval in zip(immediate, dt)))
 
     def test_model_gate_checks_ramp_rmse_and_unshifted_speed_trace(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1.0, None)
         model = Model((200.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0), feedback=Lag(0.00625, 0.0125))
         trials = []
         for i, gains in enumerate(((7.0, 0.16), (8.0, 0.15)) * 2):
@@ -1216,7 +1231,7 @@ class PsoTest(unittest.TestCase):
         self.assertEqual([call.kwargs["host_only"] for call in optimize.call_args_list], [True] * 3)
 
     def test_measured_current_replay_compares_only_shared_samples_after_an_early_stop(self):
-        setup = Setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
+        setup = fixture_setup(30, 0.025, 0.1, 0.08, 0.83, 1.67, 2000, 0.4, 1, None)
         time = np.arange(1, 300) * setup.period
         rpm = np.full(len(time), 30.0)
         trial = Trial(Path("holdout.csv"), setup, (8, 0.15), time, rpm, rpm, np.zeros(len(time)),

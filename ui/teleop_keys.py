@@ -1,8 +1,5 @@
 """Window-local keyboard input for Bench Teleop."""
 
-from motor.live import TELEOP_DOUBLE_TAP_S
-
-
 class TeleopKeys:
     tag = "BenchTeleop"
     arrows = {"Up": "forward", "Down": "reverse"}
@@ -21,7 +18,8 @@ class TeleopKeys:
         root.bind("<FocusOut>", self.focus_out, add="+")
         root.bind("<Unmap>", self.unmap, add="+")
 
-    def prepare(self):
+    def prepare(self, double_tap_s):
+        self.double_tap_ms = 1000 * double_tap_s
         self.reset()
         # Handle motion keys before a focused widget's default action, such as button activation.
         widgets = [self.root]
@@ -58,7 +56,7 @@ class TeleopKeys:
                         self.send(self.arrows[key])
                 elif not repeat and event.state & 0x000d == 0:
                     if (self.first_space is not None
-                            and ((event.time - self.first_space) & 0xffffffff) <= 1000 * TELEOP_DOUBLE_TAP_S):
+                            and ((event.time - self.first_space) & 0xffffffff) <= self.double_tap_ms):
                         self.first_space = None
                         self.send("brake")
                     else:

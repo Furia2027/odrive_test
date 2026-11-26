@@ -39,13 +39,11 @@ FIRMWARE_OPTIONS = {
         "enable_phase_interpolation": (bool, None),
     },
     "controller": {
-        "pos_gain": (float, None),
         "inertia": (float, None),
         "input_filter_bandwidth": (float, None),
         "enable_gain_scheduling": (bool, None),
         "gain_scheduling_width": (float, None),
         **{key: (bool, True) for key in PROTECTIONS},
-        "torque_ramp_rate": (float, None),
     },
     "anticogging": {
         "anticogging_enabled": (bool, False),
@@ -65,23 +63,91 @@ REQUIRED_FIELDS = {
         'vel_gain vel_integrator_gain max_command_rpm vel_ramp_rate fast_vel_ramp_rate fast_ramp_above_rpm '
         'min_command_rpm controller_min_limit_rpm controller_headroom_rpm vel_limit_tolerance '
         'software_min_limit_rpm software_max_command_factor software_target_factor '
-        'software_headroom_rpm sample_seconds count_min_interval_s'
+        'software_headroom_rpm sample_seconds count_min_interval_s software_hard_limit_factor'
     ).split(),
     'safety': (
         'max_allowed_current_limit_a supply_min_v supply_max_v operating_min_v operating_max_v '
         'watchdog_timeout stationary_max_rpm brake_match_tolerance_ohm '
         'overvoltage_match_tolerance_v current_match_tolerance_a '
-        'torque_constant_match_tolerance_nm_a bandwidth_match_tolerance'
+        'torque_constant_match_tolerance_nm_a bandwidth_match_tolerance overspeed_hold_s stall_hold_s '
+        'stall_activation_rpm stall_activation_fraction stall_progress_fraction'
     ).split(),
     'calibration': (
         'motor_timeout_s encoder_timeout_s poll_seconds max_phase_resistance_ohm '
-        'max_phase_inductance_h settle_timeout_s settle_hold_s'
+        'max_phase_inductance_h settle_timeout_s settle_hold_s reboot_wait_s spi_turn_tolerance'
     ).split(),
     'runtime': (
         'discovery_timeout_s idle_timeout_s idle_poll_s closed_loop_timeout_s closed_loop_poll_s '
-        'display_every_s'
+        'display_every_s control_primary_hz control_fallback_hz control_admission_s'
     ).split(),
 }
+
+
+MODE_FIELDS = {
+    "control": ("position_below_rpm",),
+    "position": tuple(
+        "pos_gain vel_gain vel_integrator_gain vel_ramp_rate overspeed_ratio torque_limit_nm "
+        "max_lead_turns following_limit_turns no_progress_s watchdog_timeout_s".split()),
+    "torque": tuple(
+        "torque_limit_nm kp ki slew_rate_nm_per_s firmware_limiter_gain overspeed_ratio "
+        "vel_ramp_rate fast_vel_ramp_rate fast_ramp_above_rpm watchdog_timeout_s torque_ramp_rate".split()),
+    "sensorless": tuple(
+        "vel_gain vel_integrator_gain min_command_rpm max_command_rpm handoff_rpm startup_current_a "
+        "startup_current_fraction ramp_time_s ramp_distance_rad acceleration_time_s "
+        "startup_timeout_s handoff_tolerance_rpm stall_min_rpm diagnostic_seconds".split()),
+    "teleop": tuple(
+        "default_ceiling_rpm double_tap_s brake_timeout_s brake_settle_s key_burst_gap_s "
+        "repeat_interval_s acceleration_hold_s initial_repeat_fraction arrow_max_age_s".split()),
+}
+
+
+def mode_settings(cfg, group):
+    path = f"axes.m{cfg['axis_index']}.{group}"
+    settings = cfg.get(group)
+    if not isinstance(settings, dict):
+        raise ValueError(f"motor_config.json requires an object at {path}")
+    for key in MODE_FIELDS[group]:
+        value = settings.get(key)
+        if key == "torque_ramp_rate" and key in settings and value is None:
+            continue
+        minimum = 0 if key == "vel_integrator_gain" else 1 if key == "overspeed_ratio" else 2**-149
+        if type(value) not in (int, float) or not minimum <= value <= FLOAT32_MAX:
+            raise ValueError(f"{path}.{key} must be a finite number of at least {minimum:g}")
+    if group == "position" and settings["following_limit_turns"] <= settings["max_lead_turns"]:
+        raise ValueError(f"{path}.following_limit_turns must exceed {path}.max_lead_turns")
+    if group == "control":
+        velocity = cfg["velocity"]
+        if not velocity["min_command_rpm"] < settings["position_below_rpm"] <= velocity["max_command_rpm"]:
+            raise ValueError(f"{path}.position_below_rpm must be within the axis command range and above its minimum")
+    if group == "teleop":
+        if settings["brake_settle_s"] >= settings["brake_timeout_s"]:
+            raise ValueError(f"{path}.brake_settle_s must be shorter than the brake timeout")
+        if settings["double_tap_s"] >= settings["key_burst_gap_s"]:
+            raise ValueError(f"{path}.double_tap_s must be shorter than the key burst gap")
+        if settings["initial_repeat_fraction"] > 1:
+            raise ValueError(f"{path}.initial_repeat_fraction must be at most 1")
+    if group == "sensorless":
+        if not settings["handoff_rpm"] <= settings["min_command_rpm"] <= settings["max_command_rpm"]:
+            raise ValueError(f"{path}.min_command_rpm must be between handoff_rpm and max_command_rpm")
+        if settings["stall_min_rpm"] >= settings["handoff_rpm"]:
+            raise ValueError(f"{path}.stall_min_rpm must be below handoff_rpm")
+        if settings["startup_current_fraction"] > 1:
+            raise ValueError(f"{path}.startup_current_fraction must be at most 1")
+    return settings
+
+
+def validate_rpm(rpm, cfg):
+    velocity = cfg["velocity"]
+    if type(rpm) not in (int, float) or not velocity["min_command_rpm"] <= abs(rpm) <= velocity["max_command_rpm"]:
+        raise ValueError(f"RPM magnitude must be between {velocity['min_command_rpm']} and {velocity['max_command_rpm']}")
+
+
+def mode_watchdog(cfg, mode, settings, period):
+    watchdog = min(cfg["safety"]["watchdog_timeout"], settings["watchdog_timeout_s"])
+    if watchdog <= 2 * period:
+        raise ValueError(f"axes.m{cfg['axis_index']}.{mode}.watchdog_timeout_s and the axis safety watchdog "
+                         "must exceed two admitted control periods")
+    return watchdog
 
 
 def axis_name(cfg):
@@ -138,9 +204,6 @@ def validate_config(raw, axis_index, *, read_only=False):
                        if key not in BOARD_KEYS}
     cfg.setdefault("hardware_verified", axis_index == 0)
     cfg.setdefault("encoder_present", axis_index == 0)
-    cfg.setdefault("sensorless", {"verified": axis_index == 0,
-                                  "vel_gain": 0.01 if axis_index == 0 else None,
-                                  "vel_integrator_gain": 0.05 if axis_index == 0 else None})
     serial = cfg["odrive_serial_number"]
     if not isinstance(serial, str) or len(serial) != 12 or any(c not in "0123456789ABCDEF" for c in serial):
         raise ValueError("odrive_serial_number must be 12 uppercase hexadecimal characters")
@@ -151,7 +214,7 @@ def validate_config(raw, axis_index, *, read_only=False):
             cfg["pso_encoder"] not in ("incremental", "as5047p_spi")):
         raise ValueError("axes.m0.pso_encoder must be incremental or as5047p_spi")
     mode, pin = cfg.get("encoder_mode"), cfg.get("spi_cs_gpio")
-    if "encoder_mode" in cfg and mode not in ("incremental", "ams_spi"):
+    if mode not in (None, "incremental", "ams_spi"):
         raise ValueError("encoder_mode must be incremental or ams_spi")
     if pin is not None and (type(pin) is not int or not 1 <= pin <= 8):
         raise ValueError("spi_cs_gpio must be a GPIO number from 1 to 8")
@@ -165,23 +228,23 @@ def validate_config(raw, axis_index, *, read_only=False):
     if not cfg["hardware_verified"]:
         raise ValueError(f"{axis_name(cfg)} hardware is unverified. Fill in its settings before enabling motion")
     for name in ("velocity", "safety", "calibration", "sensorless"):
-        get_group(cfg, name)
+        if not isinstance(cfg.get(name), dict):
+            raise ValueError(f"motor_config.json requires an object at axes.m{axis_index}.{name}")
     h, v, s = (cfg[k] for k in ("hardware", "velocity", "safety"))
 
-    def number(obj, key, low=0, high=math.inf):
-        if key not in obj:
-            raise ValueError(f"motor_config.json requires setting {key!r}")
-        x = obj[key]
-        if isinstance(x, bool) or not isinstance(x, (int, float)):
-            raise ValueError(f"{key} must be a number")
+    def number(group, key, low=0, high=math.inf):
+        path = f"{group}.{key}" if group in ("board", "runtime") else f"axes.m{axis_index}.{group}.{key}"
+        x = cfg[group].get(key)
+        if type(x) not in (int, float):
+            raise ValueError(f"{path} must be a number")
         if not low <= x <= high or abs(x) > FLOAT32_MAX or 0 < abs(x) < 2**-149:
-            raise ValueError(f"{key}={x} outside configured range [{low}, {high}]")
+            raise ValueError(f"{path}={x} outside configured range [{low}, {high}]")
         return float(x)
 
     # Required tuning values have no script-defined upper caps.
     for name, options in FIRMWARE_OPTIONS.items():
-        values = cfg.setdefault(name, {})
-        get_group(cfg, name)
+        cfg.setdefault(name, {})
+        values = cfg[name] = dict(get_group(cfg, name))
         allowed = options.keys() | set(REQUIRED_FIELDS.get(name, ()))
         if name == "hardware":
             allowed.update(("calib_range", "torque_constant"))
@@ -197,14 +260,14 @@ def validate_config(raw, axis_index, *, read_only=False):
                 if type(value) is not bool:
                     raise ValueError(f"{name}.{key} must be true or false")
             else:
-                number(values, key)
+                number(name, key)
                 if value == 0 and key in {"current_control_bandwidth", "gain_scheduling_width"}:
                     raise ValueError(f"{name}.{key} must be positive")
             if key == "enable_phase_interpolation" and not cfg["encoder_present"]:
                 raise ValueError(f"{key} requires an installed encoder")
 
     if h.get("torque_constant") is not None:
-        number(h, "torque_constant", low=2**-149)
+        number("hardware", "torque_constant", low=2**-149)
     if not cfg["encoder_present"] and any(h.get(key) is not None for key in ("cpr", "bandwidth", "calib_range")):
         raise ValueError("cpr, bandwidth and calib_range must be null without an encoder")
     sensorless = cfg["sensorless"]
@@ -212,7 +275,7 @@ def validate_config(raw, axis_index, *, read_only=False):
         raise ValueError("sensorless.verified must be true or false")
     for key in ("vel_gain", "vel_integrator_gain"):
         if sensorless["verified"] or sensorless.get(key) is not None:
-            number(sensorless, key)
+            number("sensorless", key)
 
     for group, names in REQUIRED_FIELDS.items():
         for key in names:
@@ -221,12 +284,11 @@ def validate_config(raw, axis_index, *, read_only=False):
             if key == "dc_max_positive_current" and cfg["board"].get(key, math.inf) is None:
                 continue
             low = -math.inf if key == "dc_max_negative_current" else 0
-            value = number(cfg[group], key, low)
+            value = number(group, key, low)
             if value == 0 and key not in {'vel_integrator_gain', 'max_regen_current', 'dc_max_negative_current'}:
-                raise ValueError(f"{group}.{key} must be positive")
-    if "position_vel_gain" in v and number(v, "position_vel_gain") == 0:
-        raise ValueError("velocity.position_vel_gain must be positive")
-    if cfg["encoder_present"] and number(h, "calib_range", 0, 0.1) == 0:
+                path = group if group in ("board", "runtime") else f"axes.m{axis_index}.{group}"
+                raise ValueError(f"{path}.{key} must be positive")
+    if cfg["encoder_present"] and number("hardware", "calib_range", 0, 0.1) == 0:
         raise ValueError("hardware.calib_range must be positive")
     for key in ("pole_pairs", "cpr"):
         if key == "cpr" and not cfg["encoder_present"]:
@@ -243,7 +305,7 @@ def validate_config(raw, axis_index, *, read_only=False):
         raise ValueError("min_command_rpm exceeds max_command_rpm")
     if v["vel_limit_tolerance"] < 1:
         raise ValueError("Overspeed tolerance must be at least 1")
-    if min(v["software_max_command_factor"], v["software_target_factor"]) < 1:
+    if min(v["software_max_command_factor"], v["software_target_factor"], v["software_hard_limit_factor"]) < 1:
         raise ValueError("Velocity software speed factors must be at least 1")
     if v["count_min_interval_s"] >= v["sample_seconds"]:
         raise ValueError("Velocity count interval must be shorter than sample interval")
@@ -254,6 +316,10 @@ def validate_config(raw, axis_index, *, read_only=False):
     if max(v["sample_seconds"], cfg["runtime"]["closed_loop_poll_s"]) >= s["watchdog_timeout"]:
         raise ValueError("Control sample/poll intervals must be shorter than watchdog timeout")
     r, cal = cfg["runtime"], cfg["calibration"]
+    if r["control_fallback_hz"] > r["control_primary_hz"]:
+        raise ValueError("runtime.control_fallback_hz must be at most runtime.control_primary_hz")
+    if r["control_admission_s"] * r["control_fallback_hz"] < 1:
+        raise ValueError("runtime.control_admission_s must cover a full fallback period")
     if r["idle_poll_s"] >= r["idle_timeout_s"] or r["closed_loop_poll_s"] >= r["closed_loop_timeout_s"]:
         raise ValueError("State poll intervals must be shorter than their timeouts")
     if cal["poll_seconds"] >= min(cal["motor_timeout_s"], cal["encoder_timeout_s"],
@@ -261,6 +327,10 @@ def validate_config(raw, axis_index, *, read_only=False):
         raise ValueError("Calibration poll interval must be shorter than its timeouts")
     if cal["settle_hold_s"] >= cal["settle_timeout_s"]:
         raise ValueError("Calibration settle hold must be shorter than its timeout")
+    if max(s["stall_activation_fraction"], s["stall_progress_fraction"]) > 1:
+        raise ValueError("safety.stall_activation_fraction and safety.stall_progress_fraction must be at most 1")
+    if cal["spi_turn_tolerance"] >= 1:
+        raise ValueError("calibration.spi_turn_tolerance must be below 1")
     if s["supply_min_v"] >= s["supply_max_v"]:
         raise ValueError("supply voltage range inverted")
     return cfg
@@ -421,7 +491,7 @@ def preflight(dev, cfg, *, pso_capture=False):
     if (a.motor.config.pre_calibrated != absolute or a.encoder.config.pre_calibrated != absolute
             or not valid_motor_calibration(a, cfg) or not valid_encoder_calibration(a)):
         script = (".venv/bin/python -m motor.calibrate_m0_x with the wired --cs-gpio"
-                  if absolute and "encoder_mode" not in cfg
+                  if absolute and cfg.get("encoder_mode") is None
                   else f".venv/bin/python -m motor.calibrate_m0 --axis {cfg['axis_index']}")
         raise RuntimeError(f"{axis_name(cfg)} needs motor and encoder calibration. Run {script}.")
     if not math.isfinite(a.encoder.pos_estimate) or not math.isfinite(a.encoder.vel_estimate):
@@ -460,6 +530,11 @@ def firmware_options(axis, cfg, *, report=False):
             if report:
                 print(f"{axis_name(cfg)} {path}.{key}: available (live {live})")
             settings.append((path, obj, key, value, live))
+    if report:
+        for group, key in (("position", "pos_gain"), ("torque", "torque_ramp_rate")):
+            path = f"controller.config.{key}"
+            live = getattr(controller, key, None)
+            print(f"{axis_name(cfg)} {path}: " + ("unsupported" if live is None else f"available (live {live})"))
     if missing and not report:
         raise RuntimeError("Configured firmware properties unavailable: " + ", ".join(missing))
     return settings

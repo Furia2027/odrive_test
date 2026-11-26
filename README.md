@@ -55,7 +55,7 @@ before powered calibration. Successful SPI calibration is saved and checked
 after reboot. Use the CLI to switch the drive back to A/B mode.
 
 **Control** is the default. It runs `control_m0.py` on M0 and chooses
-position below 200 RPM in magnitude or torque at 200 RPM and above.
+position below the configured RPM boundary and torque at or above it (200 RPM by default).
 **Velocity** runs `vel_m0.py` with encoder feedback. **Torque** runs
 `torque_m0.py` on M0. **Encoder** opens the read-only `encoder_m0.py`
 count monitor while IDLE, using **Monitor encoder** and **Stop monitor**.
@@ -72,7 +72,7 @@ Review the ceiling, ramp, and firmware trip before confirming. Enter a
 new signed target and click **Apply RPM**. Zero holds in closed loop.
 Reversals ramp through zero and wait for both speed readings to settle.
 Control keeps its starting mode and accepts targets on that side of the
-200 RPM magnitude boundary, plus zero. A lost GUI heartbeat stops the
+configured RPM boundary, plus zero. A lost GUI heartbeat stops the
 run through the same cleanup path as **Stop test**.
 
 The **Teleop** panel under **Run events** uses the axis and mode selected
@@ -82,9 +82,9 @@ to increase speed within the ceiling. Releasing it keeps the last target.
 The indicators show the controller's active direction, and reversals wait
 for near-zero speed. Tap **Space** twice to brake and hold zero. **Stop
 test**, **Esc**, switching windows, or minimizing ends Teleop and requests
-IDLE. Control Teleop on M0 selects Position for ceilings below 200 RPM
-and Torque for ceilings from 200 RPM up to the configured limit
-(2,200 RPM by default). That mode stays fixed until the session ends.
+IDLE. Control Teleop on M0 selects its mode using the approved ceiling and
+the same configured boundary as Control. The mode stays fixed until the
+session ends.
 
 **Tune parameters** opens a dock beside Drive operations with the gains and
 ramps for the selected mode.
@@ -188,7 +188,7 @@ offset calibration on the selected axis.
 The sensorless test repeats motor R/L calibration before handoff at 550 RPM.
 Use a signed target from 550 to 800 RPM within the axis's configured command
 range. For M1, verify that the motor and load permit the 550 RPM handoff and
-the requested target, fill in its sensorless PI gains, then set
+the requested target, fill in its sensorless profile, then set
 `sensorless.verified: true`. M0 retains the original gains of 0.01 and 0.05.
 The sensorless test can compare estimated turns with A/B counts when an encoder
 is configured. Phase comparison also needs a prior A/B offset calibration.
@@ -198,17 +198,24 @@ Add `--continuous` for the existing supervised run until Ctrl+C or a fault.
 ### M0 automatic position and torque control
 
 Run `.venv/bin/python -m motor.control_m0 30` or omit the RPM for the repeat-test
-console. The controller chooses position mode below 200 RPM in either
-direction, and torque mode at 200 RPM and above. The mode is fixed for each trial.
-Both modes rely on the ODrive firmware overspeed trip.
-Position mode limits the target lead to 0.05 turns and the trial torque to
-0.08 N·m, or the existing limit if lower. Ctrl+C requests IDLE.
+console. The controller compares the magnitude of the signed target with
+`axes.m0.control.position_below_rpm` (200 RPM in the shipped file). It
+selects position below that boundary and torque at or above it. The mode stays
+fixed throughout the trial. Both modes rely on the ODrive firmware overspeed
+trip. Ctrl+C requests IDLE.
 
-Tune `axes.m0.controller.pos_gain` in `motor_config.json` in s⁻¹. The script
-reads it before each trial, shows it at confirmation, and records it in the
-CSV. Position trials use 20 when the setting is missing or `null`.
-Tune the position-mode velocity P gain with
-`axes.m0.velocity.position_vel_gain` (default 0.12 N·m per turn/s).
+`axes.m0.position.torque_limit_nm` requests the position-mode cap in N·m.
+The shipped value is 0.08 N·m. The actual firmware cap also accounts for the
+existing drive limit, `hardware.torque_lim`, and the configured motor current
+limits multiplied by the calibrated torque constant. The confirmation and CSV
+show both requested and applied firmware caps. During motion, the
+`active_torque_limit_nm` samples account for the effective current available
+at each sample. Torque mode uses its own `axes.m0.torque.torque_limit_nm`.
+
+Tune the outer position P gain and inner velocity P and I gains under
+`axes.m0.position`. Position PSO searches the two P gains and requires
+`position.vel_integrator_gain` to be zero. A normal bench position trial can
+use a nonzero value.
 
 Position trials write `logs/m0_position_*.csv` with position, following error,
 and velocity feed-forward. In these files, `setpoint_rpm` is the requested
@@ -239,8 +246,8 @@ Run the offline tuner with the bench environment's NumPy installation.
 ```
 
 Velocity tuning searches the drive's `velocity.vel_gain` and
-`velocity.vel_integrator_gain`. Position tuning searches `controller.pos_gain` and
-`velocity.position_vel_gain`. Torque tuning searches `torque.kp` and
+`velocity.vel_integrator_gain`. Position tuning searches `position.pos_gain` and
+`position.vel_gain`. Torque tuning searches `torque.kp` and
 `torque.ki`. The tuner fits compatible, completed trials in `logs/` and
 reports held-out model errors and signed speeds that still need evidence.
 
@@ -414,8 +421,8 @@ direction. After the bench checks pass, type `save` to apply the pair.
 
 Calibrate M0 after powering on, then run `.venv/bin/python -m motor.torque_m0 -30`
 for a single signed RPM trial, or omit the RPM for the repeat-test console.
-The script times USB feedback with both axes IDLE. It tries 40 Hz, falls back
-to 30 Hz if needed, and refuses to arm when both miss the timing budget.
+The script times USB feedback with both axes IDLE. The shipped runtime
+settings try 40 Hz and fall back to 30 Hz. The trial requires an admitted rate.
 Press Enter to confirm the rate and start the trial. It runs until Ctrl+C
 or a fault, then requests IDLE and the shaft coasts.
 Enter `q` at the RPM prompt to exit.
@@ -428,7 +435,7 @@ to 1.0 N·m/s. A drop in the live torque cap takes effect immediately.
 `firmware_limiter_gain` controls how sharply the ODrive changes its torque
 limit with speed. Its starting value is 0.40 N·m per turn/s.
 
-`overspeed_ratio` defaults to 1.20 and must be at least 1.0. The firmware trip
+`overspeed_ratio` is 2.0 in the shipped file and must be at least 1.0. The firmware trip
 is this ratio times the greater of `controller_min_limit_rpm` and the target
 magnitude plus `controller_headroom_rpm`. At a 1,000 RPM target with 20 RPM of
 headroom, the trip is 1,224 RPM. Older configs inherit the shared
@@ -491,9 +498,10 @@ last commanded speed.**
 | `Ctrl+C` | Request IDLE immediately and exit. The shaft coasts. |
 
 Velocity is the default and supports `--axis 1` on a configured M1. On M0,
-Control uses Position for a ceiling below 200 RPM and Torque for a ceiling
-of 200 RPM or more. Explicit Torque is also available on M0. The default
-ceiling is 50 RPM, bounded by the selected axis's configured command range.
+Control uses Position below the configured RPM boundary and Torque at or
+above it. Explicit Torque is also available on M0. The default ceiling comes
+from `teleop.default_ceiling_rpm` (50 RPM on M0) and stays within the selected
+axis's configured command range.
 The effective mode and ceiling stay fixed for the run.
 
 The terminal uses keyboard repeat to detect a hold. Double Space timing
@@ -512,14 +520,58 @@ targets alongside the setpoint, measured speed, current and faults.
 
 ## Configuration
 
-`motor_config.json` has a board serial, shared `board` DC-bus settings, shared
-`runtime` timeouts, and `axes.m0` and `axes.m1`. Each axis has its own
-`hardware`, `velocity`, `controller`, `anticogging`, `sensorless`, `safety`,
-and `calibration` settings. Legacy JSON with top-level M0 settings still loads
-for M0. In the new schema the original M0 values are under `axes.m0`; the
-five shared DC-bus settings have moved from `hardware` to `board`.
-`board.dc_max_positive_current: null` selects the firmware's unlimited default.
-The existing brake resistor is 2 Ω and the configured overvoltage trip is 28 V.
+Set the board serial and DC-bus limits at the top level under
+`odrive_serial_number` and `board`. `board.dc_max_positive_current: null`
+selects the firmware's unlimited default. `runtime` holds shared timings.
+Edit each motor under `axes.m0` or `axes.m1`. M1 ships unverified and
+supports velocity, sensorless velocity, and velocity Teleop once configured
+for the respective operation. Position, torque, and automatic mode are
+available on M0.
+
+| Group | What to tune |
+| --- | --- |
+| `hardware`, `controller`, `anticogging` | Motor and encoder values, general firmware settings, and the existing anticogging options. |
+| `control` | `position_below_rpm` selects the automatic mode based on target magnitude. |
+| `position` | `pos_gain` in s⁻¹, `vel_gain` in N·m/(turn/s), and `vel_integrator_gain` in N·m/turn. `vel_ramp_rate` uses turn/s². `max_lead_turns` and `following_limit_turns` use turns. `no_progress_s` and `watchdog_timeout_s` use seconds. `torque_limit_nm` uses N·m and `overspeed_ratio` is dimensionless. |
+| `velocity` | Encoder-velocity gains, normal and fast ramps in turn/s², and the speed envelope and polling intervals. The command range also bounds the other modes. |
+| `torque` | Speed PI, torque cap and slew, firmware limiter, overspeed ratio, independent normal and fast ramps, and the watchdog. A null `torque_ramp_rate` selects firmware passthrough. A positive value selects firmware torque ramp in N·m/s. |
+| `sensorless` | Gains, target and handoff speeds in RPM, startup current and its fraction of the motor current limit, electrical ramp distance in radians, and startup and diagnostic timings in seconds. Set `verified` only after filling in the profile. |
+| `safety`, `calibration` | Supply and current limits, stationary and encoder stall thresholds, overspeed hold time, watchdog, calibration checks and timeouts, and SPI hand-turn tolerance as a fraction of one revolution. |
+| `teleop` | Default ceiling in RPM, double-Space window, terminal key repeat, arrow-event age, and brake settle and timeout in seconds. |
+| Shared `runtime` | Discovery, polling, and display timings. Ordinary position and torque admission tries `control_primary_hz` and then `control_fallback_hz` for `control_admission_s` while IDLE. The synchronized Position recorder uses its established capture schedule. |
+
+Position and torque use the lower of their mode watchdog and
+`safety.watchdog_timeout`. It must exceed two admitted loop periods. The
+following-error limit must exceed the position lead limit. Required motion
+settings must be explicit in JSON. After editing, use **Check drive** to
+refresh the GUI's mode and Teleop settings.
+
+### Migrating an older Hall configuration
+
+1. Start with the updated `motor_config.json` as a template and copy your
+   board, runtime, and per-axis hardware and tuning values into it. For a
+   flat M0 file, place M0 values under `axes.m0` and copy the five DC-bus
+   fields from the old `hardware` group to `board`.
+2. Move `controller.pos_gain` to `position.pos_gain` and
+   `velocity.position_vel_gain` to `position.vel_gain`. For missing or
+   formerly null gains, the previous position runner used 20 and 0.12
+   respectively. Keep `position.vel_integrator_gain` at 0 to match it.
+3. Initialize `position.vel_ramp_rate` from the old normal velocity ramp and
+   `position.overspeed_ratio` from the old torque overspeed ratio. If the
+   old torque ratio was absent, use the old `velocity.vel_limit_tolerance`.
+   Initialize `position.torque_limit_nm` to the lower of 0.08 N·m and the
+   old torque-mode cap.
+4. Move `controller.torque_ramp_rate` to `torque.torque_ramp_rate` and
+   copy the old velocity ramp rates and fast-ramp threshold into `torque`
+   as well. Keep the old torque limit and gains. Fill in the remaining new
+   settings from the template and leave M1 unverified until its settings
+   match the installed motor.
+
+`--check-config` remains available for read-only inspection with an older
+file. PSO compares the active settings to the capture metadata. If settings
+differ, record a compatible reference. The existing PSO validation speeds
+still apply, so a Control boundary that puts one of those speeds in another
+mode can prevent full qualification.
 
 ### Firmware settings
 
@@ -528,8 +580,8 @@ in Nm/A. `pole_pairs` and `cpr` are positive integers. `current_lim`,
 `current_lim_margin`, and `calibration_current` are in amperes.
 `resistance_calib_max_voltage` is in volts. `bandwidth` is the encoder PLL
 bandwidth in 1/s. `calib_range` is the fractional tolerance for the encoder
-calibration scan. M0 retains a 10 A current limit, 10 A calibration current,
-140 1/s encoder bandwidth, and 0.02 calibration tolerance.
+calibration scan. The current M0 profile sets a 40 A current limit, 10 A calibration current,
+150 1/s encoder bandwidth, and 0.02 calibration tolerance.
 
 The table lists JSON fields and their destination under the selected axis.
 For optional settings, `null` retains the live value. Stock defaults are shown
@@ -545,7 +597,7 @@ again at IDLE. Calibration and sensorless runs keep anticogging off.
 | hardware | `torque_lim` | `motor.config.torque_lim` | Nm, torque ceiling along with current limiting | null / unlimited |
 | hardware | `torque_constant` | `motor.config.torque_constant` | Nm/A, applied when configuring calibration | null / estimate from motor KV |
 | hardware | `enable_phase_interpolation` | `encoder.config.enable_phase_interpolation` | Interpolate electrical phase between counts | null / true |
-| controller | `pos_gain` | `controller.config.pos_gain` | (turn/s)/turn, position loop P gain | M0: 20, M1: null / 20 |
+| position | `pos_gain` | `controller.config.pos_gain` | (turn/s)/turn, position loop P gain | M0: 10, M1: null / 20 |
 | controller | `inertia` | `controller.config.inertia` | Nm/(turn/s²), acceleration feed-forward in velocity ramp, position filter, and trajectory modes | null / 0 |
 | controller | `input_filter_bandwidth` | `controller.config.input_filter_bandwidth` | 1/s, position input filter | null / 2 |
 | controller | `enable_gain_scheduling` | `controller.config.enable_gain_scheduling` | Scale PI gains around zero position error in position control | null / false |
@@ -553,7 +605,7 @@ again at IDLE. Calibration and sensorless runs keep anticogging off.
 | controller | `enable_vel_limit` | `controller.config.enable_vel_limit` | Clamp commanded velocity | true / true |
 | controller | `enable_overspeed_error` | `controller.config.enable_overspeed_error` | Trip on estimated velocity beyond `vel_limit × vel_limit_tolerance` | true / true |
 | controller | `enable_current_mode_vel_limit` | `controller.config.enable_current_mode_vel_limit` | Velocity limiting in torque/current control | true / true |
-| controller | `torque_ramp_rate` | `controller.config.torque_ramp_rate` | Nm/s in torque-ramp input mode | null / 0.01 |
+| torque | `torque_ramp_rate` | `controller.config.torque_ramp_rate` | Nm/s in torque-ramp input mode | null / 0.01 |
 | anticogging | `anticogging_enabled` | `controller.config.anticogging.anticogging_enabled` | Allow an existing valid map to supply torque feed-forward | false / true |
 | anticogging | `calib_pos_threshold` | `controller.config.anticogging.calib_pos_threshold` | encoder counts of position error | null / 1 |
 | anticogging | `calib_vel_threshold` | `controller.config.anticogging.calib_vel_threshold` | encoder counts/s of speed | null / 1 |
@@ -575,11 +627,11 @@ read-only command to verify what this board exposes.
 
 | Fields | Units and behavior |
 | --- | --- |
-| `vel_gain`, `vel_integrator_gain` | Firmware velocity PI gains in Nm/(turn/s) and Nm/((turn/s)·s). M0 encoder defaults are 0.085 and 0.15. |
-| `vel_ramp_rate`, `fast_vel_ramp_rate`, `fast_ramp_above_rpm` | Ramp rates in (turn/s)/s. Python selects the fast ramp above the configured RPM threshold. M0 uses 1 turn/s² for both, with a 100 RPM boundary. |
+| `vel_gain`, `vel_integrator_gain` | Firmware velocity PI gains in Nm/(turn/s) and Nm/((turn/s)·s). M0 encoder values are 0.05 and 0.25. |
+| `vel_ramp_rate`, `fast_vel_ramp_rate`, `fast_ramp_above_rpm` | Ramp rates in (turn/s)/s. Python selects the fast ramp above the configured RPM threshold. M0 uses 0.1 and 10 turn/s², with a 199 RPM boundary. |
 | `min_command_rpm`, `max_command_rpm` | Python command magnitude bounds. M0 accepts 1–2,200 RPM. |
-| `controller_min_limit_rpm`, `controller_headroom_rpm`, `vel_limit_tolerance` | Python converts the greater of the minimum and target magnitude plus headroom to firmware turns/s, capped by `max_command_rpm`. The dimensionless tolerance sets the firmware overspeed trip. M0 uses 20 RPM, 20 RPM, and 1.2. |
-| `software_min_limit_rpm`, `software_max_command_factor`, `software_target_factor`, `software_headroom_rpm` | Python overspeed threshold = min(max command × max-command factor, max(software minimum, target magnitude × target factor + headroom)). M0 uses 20 RPM, 1.12, 1.2, and 10 RPM. |
+| `controller_min_limit_rpm`, `controller_headroom_rpm`, `vel_limit_tolerance` | Python converts the greater of the minimum and target magnitude plus headroom to firmware turns/s, capped by `max_command_rpm`. The dimensionless tolerance sets the firmware overspeed trip. M0 uses 20 RPM, 20 RPM, and 2.0. |
+| `software_min_limit_rpm`, `software_max_command_factor`, `software_target_factor`, `software_headroom_rpm` | Python overspeed threshold = min(max command × max-command factor, max(software minimum, target magnitude × target factor + headroom)). M0 uses 1 RPM, 1.12, 1.2, and 10 RPM. |
 | `sample_seconds`, `count_min_interval_s` | Host polling and minimum count measurement interval, in seconds. M0 uses 0.07 s and 0.012 s. The shared `runtime.display_every_s` only limits terminal output. |
 | `safety`, `calibration`, `runtime` | Per-axis supply/operating voltage windows, maximum permitted motor current, stationary-speed threshold, matching tolerances, firmware watchdog timeout, and calibration acceptance criteria. The ranges, state deadlines, and polling intervals use the units in their field names. |
 

@@ -22,11 +22,11 @@ from .m0_display import ERROR_KEYS, TelemetryTable, VELOCITY_COLUMNS
 from .live import TARGET_COLUMNS, slew_rpm
 from .motor_core import (
     FLOAT32_MAX, PROTECTIONS, check_anticogging, check_power, confirm_motion, enter_closed_loop,
-    ensure_idle, exclusive_motion, fault_codes, find_odrive, load_config, preflight, safe_idle,
+    ensure_idle, exclusive_motion, fault_codes, find_odrive, load_config, mode_settings, mode_watchdog,
+    preflight, safe_idle, validate_rpm,
 )
 from .vel_m0 import DiagnosticStop, check_faults, overspeed, speed_limits, stall
 
-ADMISSION_SECONDS = 2.0
 LOG_QUEUE_SIZE = 64
 DIAGNOSTIC_COLUMNS = (
     "read_span_s", "loop_interval_s", "id_setpoint_a", "encoder_shadow_count",
@@ -188,12 +188,15 @@ def read_feedback(dev, axis, *, expected_state, include_position=False):
                     ibus, brake_armed, brake_saturated, position, iq_at, encoder_at)
 
 
-def admit_control_period(dev, axis, *, reader=None):
+def admit_control_period(dev, axis, cfg, *, reader=None):
     reader = read_feedback if reader is None else reader
-    for hz in (40, 30):
+    runtime = cfg["runtime"]
+    rates = tuple(dict.fromkeys((runtime["control_primary_hz"], runtime["control_fallback_hz"])))
+    seconds = runtime["control_admission_s"]
+    for hz in rates:
         period = 1.0 / hz
         start = time.monotonic()
-        for tick in range(int(ADMISSION_SECONDS * hz)):
+        for tick in range(int(seconds * hz)):
             release = start + tick * period
             delay = release - time.monotonic()
             if delay > 0:
@@ -202,37 +205,23 @@ def admit_control_period(dev, axis, *, reader=None):
             if time.monotonic() - release > period / 2:
                 break
         else:
-            delay = start + ADMISSION_SECONDS - time.monotonic()
+            delay = start + seconds - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
             return period
-    raise RuntimeError("USB feedback did not meet the read budget at 40 Hz or 30 Hz")
+    raise RuntimeError("USB feedback did not meet the read budget at " + " or ".join(f"{hz:g} Hz" for hz in rates))
 
 
 def validate_trial(rpm, cfg):
-    v = cfg["velocity"]
     if cfg["axis_index"] != 0:
         raise ValueError("This torque test requires M0")
-    if not math.isfinite(rpm) or not v["min_command_rpm"] <= abs(rpm) <= v["max_command_rpm"]:
-        raise ValueError(f"RPM magnitude must be between {v['min_command_rpm']} and {v['max_command_rpm']}")
-    settings = cfg.get("torque")
-    if not isinstance(settings, dict):
-        raise ValueError("motor_config.json requires an axes.m0.torque object")
-    settings = {"firmware_limiter_gain": 0.40, "overspeed_ratio": v["vel_limit_tolerance"],
-                "slew_rate_nm_per_s": 1.0, **settings}
-    for key in ("torque_limit_nm", "kp", "ki", "firmware_limiter_gain", "slew_rate_nm_per_s"):
-        value = settings.get(key)
-        if type(value) not in (int, float) or not 2**-149 <= value <= FLOAT32_MAX:
-            raise ValueError(f"axes.m0.torque.{key} must be a finite positive number")
-    ratio = settings["overspeed_ratio"]
-    if type(ratio) not in (int, float) or not 1.0 <= ratio <= FLOAT32_MAX:
-        raise ValueError("axes.m0.torque.overspeed_ratio must be a finite number of at least 1.0 "
-                         "within the firmware range")
-    torque_ramp_rate = cfg["controller"].get("torque_ramp_rate")
-    if torque_ramp_rate is not None and (type(torque_ramp_rate) not in (int, float)
-                                         or not 2**-149 <= torque_ramp_rate <= FLOAT32_MAX):
-        raise ValueError("axes.m0.controller.torque_ramp_rate must be null or a finite positive number")
-    return settings
+    validate_rpm(rpm, cfg)
+    return mode_settings(cfg, "torque")
+
+
+def ramp_rate(settings, rpm):
+    key = "fast_vel_ramp_rate" if abs(rpm) > settings["fast_ramp_above_rpm"] else "vel_ramp_rate"
+    return settings[key]
 
 
 def firmware_limits(rpm, velocity, soft_limit, cap, gain):
@@ -259,8 +248,11 @@ def motor_torque_cap(motor_config, hardware, requested_limit):
     if not (0 < torque_constant < math.inf and live_cap > 0):
         raise RuntimeError("Invalid firmware torque settings")
     configured_cap = hardware["torque_lim"] if hardware["torque_lim"] is not None else math.inf
-    return min(requested_limit, live_cap, configured_cap,
-               min(motor_config.current_lim, hardware["current_lim"]) * torque_constant)
+    cap = min(requested_limit, live_cap, configured_cap,
+              min(motor_config.current_lim, hardware["current_lim"]) * torque_constant)
+    if not 2**-149 <= cap <= FLOAT32_MAX:
+        raise RuntimeError("Invalid effective firmware torque cap")
+    return cap
 
 
 def pi_step(error, dt, integral, kp, ki, limit, *, hold_integral=False,
@@ -364,7 +356,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
     limiter_gain = settings["firmware_limiter_gain"]
     overspeed_ratio = settings["overspeed_ratio"]
     slew_rate = settings["slew_rate_nm_per_s"]
-    torque_ramp_rate = cfg["controller"].get("torque_ramp_rate")
+    torque_ramp_rate = settings["torque_ramp_rate"]
     input_mode = INPUT_MODE_PASSTHROUGH if torque_ramp_rate is None else INPUT_MODE_TORQUE_RAMP
     input_mode_name = "PASSTHROUGH" if torque_ramp_rate is None else "TORQUE_RAMP"
     v = {**cfg["velocity"], "vel_limit_tolerance": overspeed_ratio}
@@ -372,10 +364,8 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
     dev = dev if dev is not None else find_odrive(cfg)
     axis = preflight(dev, cfg, pso_capture=pso_capture)
     check_faults(fault_codes(dev.axis1, sensorless=True), "ODrive M1 reported a fault")
-    period = admit_control_period(dev, axis)
-    watchdog = min(s["watchdog_timeout"], 0.15)
-    if watchdog <= 2 * period:
-        raise RuntimeError("Torque trial watchdog must exceed two control periods")
+    period = admit_control_period(dev, axis, cfg)
+    watchdog = mode_watchdog(cfg, "torque", settings, period)
     peak_rpm = abs(rpm)
     direction = math.copysign(1, rpm)
     ceiling = live.ceiling if live is not None else peak_rpm
@@ -385,7 +375,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
         check_setup(period, torque_cap)
     speed_ceiling_rpm, firmware_trip_rpm = firmware_limits(ceiling, v, tracking_limit, torque_cap, limiter_gain)
     torque_at_target = available_drive_torque(torque_cap, speed_ceiling_rpm, limiter_gain, peak_rpm)
-    ramp = v["fast_vel_ramp_rate"] if peak_rpm > v["fast_ramp_above_rpm"] else v["vel_ramp_rate"]
+    ramp = ramp_rate(settings, rpm)
     live_prompt = live.confirmation(ramp) if live is not None else ""
     initial_rpm = live.start_rpm if live is not None else rpm
     (confirm or confirm_motion)(
@@ -505,7 +495,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
                 magnitude = live.guard_rpm(setpoint * 60)
                 _, tracking, _ = speed_limits(v, magnitude, v["max_command_rpm"], sensorless=False)
                 _, trip = firmware_limits(magnitude, v, tracking, torque_cap, limiter_gain)
-                overspeed(now, None, estimated_rpm, count_rpm, trip, trip)
+                overspeed(now, None, estimated_rpm, count_rpm, trip, trip, s["overspeed_hold_s"])
                 was_braking = live.braking
                 target = live.update(now, setpoint * 60, estimated_rpm, count_rpm, ramp * 60)
                 setpoint = 0.0 if live.braking else slew_rpm(setpoint, target / 60, ramp * dt)
@@ -534,7 +524,7 @@ def run(rpm, cfg, dev=None, *, capture=False, confirm=None, check_cancel=None, l
                                                  direction * estimated_rpm)
             driving_at_limit = drive_limit > 0 and direction * firmware_torque >= 0.99 * drive_limit
             stalled_since = stall(now, stalled_since, setpoint * 60,
-                                  count_rpm if driving_at_limit and setpoint else None, peak_rpm)
+                                  count_rpm if driving_at_limit and setpoint else None, peak_rpm, s)
 
             logger.check()
             if live is not None and check_cancel is not None:

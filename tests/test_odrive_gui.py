@@ -47,8 +47,12 @@ class BenchWorkspaceTest(unittest.TestCase):
 class BenchWorkerTest(unittest.TestCase):
     def test_teleop_dispatch_uses_shared_runner(self):
         operator = Mock()
-        with patch.object(worker.teleop_motor, "run_teleop") as command, patch.object(worker.core, "load_config") as load:
+        cfg = {**worker.core.load_config(), "axis_index": 1}
+        cfg["teleop"]["arrow_max_age_s"] = 0.4
+        with (patch.object(worker.teleop_motor, "run_teleop") as command,
+              patch.object(worker.core, "load_config", return_value=cfg) as load):
             worker.perform("teleop", 1, None, operator, {"mode": "velocity", "ceiling": 35})
+            self.assertEqual(operator.teleop_arrow_max_age_s, 0.4)
             load.assert_called_once_with(1, read_only=False)
             command.assert_called_once_with(load.return_value, mode="velocity", ceiling_rpm=35,
                                             read_events=operator.take_teleop, notify=operator.notify,
@@ -58,6 +62,7 @@ class BenchWorkerTest(unittest.TestCase):
         operator = object.__new__(worker.Operator)
         operator.check_cancel = Mock()
         operator.teleop_events = Queue(maxsize=32)
+        operator.teleop_arrow_max_age_s = 0.25
         for event in ((0, "forward"), (0.8, "reverse")):
             operator.teleop_events.put_nowait(event)
         self.assertEqual(operator.take_teleop(1), ["reverse"])
@@ -72,6 +77,7 @@ import time
 from ui import worker
 
 def perform(action, axis, rpm, operator, options):
+    operator.teleop_arrow_max_age_s = worker.core.load_config()["teleop"]["arrow_max_age_s"]
     operator.confirm("Teleop mock")
     operator.notify("running", None)
     try:
@@ -483,7 +489,8 @@ class BenchDesktopTest(unittest.TestCase):
         self.assertIn("Torque", app.teleop_text.get())
         with patch.object(app, "launch", return_value=True) as launch:
             app.teleop_button.invoke()
-        launch.assert_called_once_with("teleop", options={"mode": "control", "ceiling": 2200.0})
+        launch.assert_called_once_with("teleop", options={"mode": "control", "ceiling": 2200.0,
+                                                        "double_tap_s": 0.30, "position_below_rpm": 200})
         app.mode.set("Torque")
         self.assertFalse(app.teleop_button.instate(("disabled",)))
         app.teleop_ceiling.set("50")
@@ -497,7 +504,29 @@ class BenchDesktopTest(unittest.TestCase):
         self.assertEqual(app.rpm.get(), "-30")
         with patch.object(app, "launch", return_value=True) as launch:
             app.teleop_button.invoke()
-        launch.assert_called_once_with("teleop", options={"mode": "velocity", "ceiling": 35.0})
+        launch.assert_called_once_with("teleop", options={"mode": "velocity", "ceiling": 35.0, "double_tap_s": 0.30})
+
+    def test_control_uses_configured_boundary_for_run_and_teleop(self):
+        app = self.app
+        idle = dict(idle=True, state=1, encoder_ready=True, faults={}, calibration_issue="",
+                    motion_issue="", rpm_range=(1, 2200))
+        m0 = {**idle, "position_below_rpm": 120, "teleop": {"default_ceiling_rpm": 119, "double_tap_s": 0.2}}
+        app.status = {"serial": "MOCK", "both_idle": True, "axes": [m0, idle]}
+        app.rpm.set("-119")
+        self.assertEqual(app.selected_tuning_mode(), "position")
+        self.assertEqual(app.teleop_ceiling.get(), "119")
+        self.assertIn("Position", app.teleop_text.get())
+        app.allow_live.set(True)
+        app.ceiling.set("120")
+        self.assertTrue(app.run_button.instate(("disabled",)))
+        app.rpm.set("-120")
+        self.assertEqual(app.selected_tuning_mode(), "torque")
+        app.teleop_ceiling.set("120")
+        self.assertIn("Torque", app.teleop_text.get())
+        with patch.object(app, "launch", return_value=True) as launch:
+            app.start_teleop()
+        launch.assert_called_once_with("teleop", options={"mode": "control", "ceiling": 120,
+                                                        "double_tap_s": 0.2, "position_below_rpm": 120})
 
     def test_teleop_indicators_and_callbacks_follow_worker_state(self):
         app = self.app
@@ -536,6 +565,7 @@ class BenchDesktopTest(unittest.TestCase):
         app = self.app
         app.action, app.is_running = "teleop", True
         keys = app.teleop_keys
+        keys.prepare(0.18)
         with patch.object(keys, "send") as send:
             for timestamp in (100, 130, 160):
                 if timestamp > 100:
@@ -811,8 +841,8 @@ class BenchDesktopTest(unittest.TestCase):
         app.process = SimpleNamespace(stdin=io.StringIO())
         app.action = "pso_analyze"
         info = {"mode": "position", "revision": "a", "bounds": pso_m0.BOUNDS["position"],
-                "fields": [("controller.pos_gain", "Position P", 8),
-                           ("velocity.position_vel_gain", "Position velocity P", 0.15)]}
+                "fields": [("position.pos_gain", "Position P", 8),
+                           ("position.vel_gain", "Position velocity P", 0.15)]}
         app.handle("pso_info", info)
         app.handle("pso_analysis", {"failures": ["holdout failed"], "missing": [-30, 30]})
         app.handle("pso_analysis", {"scope": ["-30 RPM, 25 ms"], "provisional": True,

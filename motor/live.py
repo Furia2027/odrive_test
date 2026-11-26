@@ -1,8 +1,8 @@
 """Signed targets shared by the live versions of the bench runners."""
 import math
 
-POSITION_BOUNDARY_RPM = 200.0
-TELEOP_DOUBLE_TAP_S = 0.30
+from .motor_core import mode_settings
+
 TARGET_COLUMNS = (
     ("requested_rpm", "Requested RPM", "+g"),
     ("active_target_rpm", "Target RPM", "+g"),
@@ -10,9 +10,9 @@ TARGET_COLUMNS = (
 )
 
 
-def effective_mode(action, rpm):
+def effective_mode(action, rpm, position_below_rpm):
     if action == "auto":
-        return "position" if abs(rpm) < POSITION_BOUNDARY_RPM else "torque"
+        return "position" if abs(rpm) < position_below_rpm else "torque"
     return action
 
 
@@ -30,13 +30,14 @@ class LiveRPM:
         self.action = action
         if type(rpm) not in (int, float) or not math.isfinite(rpm):
             raise ValueError("A finite starting RPM is required.")
-        self.mode = effective_mode(action, rpm)
+        self.position_below_rpm = mode_settings(cfg, "control")["position_below_rpm"] if action == "auto" else None
+        self.mode = effective_mode(action, rpm, self.position_below_rpm)
         maximum = limits["max_command_rpm"]
         if (not self.minimum <= abs(rpm) <= maximum
                 or type(ceiling) not in (int, float) or not abs(rpm) <= ceiling <= maximum):
             raise ValueError(f"Live RPM ceiling must cover the starting target and be at most {maximum:g} RPM.")
-        if self.mode == "position" and ceiling >= POSITION_BOUNDARY_RPM:
-            raise ValueError(f"Position live ceiling must be below {POSITION_BOUNDARY_RPM:g} RPM.")
+        if self.mode == "position" and ceiling >= self.position_below_rpm:
+            raise ValueError(f"Position live ceiling must be below {self.position_below_rpm:g} RPM.")
         self.ceiling = ceiling
         self.threshold = cfg["safety"]["stationary_max_rpm"]
         self.hold = cfg["calibration"]["settle_hold_s"]
@@ -66,9 +67,9 @@ class LiveRPM:
                 rpm == 0 or self.minimum <= abs(rpm) <= self.ceiling)
             if not valid:
                 self.emit("rpm_rejected", {"sequence": seq, "detail": "Target is outside the approved live RPM range."})
-            elif rpm and effective_mode(self.action, rpm) != self.mode:
+            elif rpm and effective_mode(self.action, rpm, self.position_below_rpm) != self.mode:
                 self.emit("rpm_rejected", {"sequence": seq,
-                                          "detail": f"Start a new Control run to cross {POSITION_BOUNDARY_RPM:g} RPM."})
+                                          "detail": f"Start a new Control run to cross {self.position_below_rpm:g} RPM."})
             else:
                 self.requested, self.sequence = rpm, seq
                 self.emit("rpm_accepted", {"sequence": seq, "rpm": rpm})

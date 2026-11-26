@@ -18,6 +18,7 @@ from motor.paths import LOGS
 
 NANOSECONDS = 1_000_000_000
 HOST_MARGIN_NS = 2_000_000
+HOST_CONTROL_RATES_HZ = (40, 30)
 HOST_MIN_RATE = 180
 HOST_MAX_GAP_NS = 15_000_000
 HEADER = (
@@ -134,7 +135,7 @@ class HostCapture:
 def admit_host_capture(dev, cfg, reader, *, check_cancel=None, seconds=2):
     axis = dev.axis0
     failures = []
-    for hz in (40, 30):
+    for hz in HOST_CONTROL_RATES_HZ:
         motor_core.ensure_idle(dev, cfg)
         recorder = HostCapture(axis, seconds)
         start, period = time.monotonic(), 1 / hz

@@ -18,10 +18,11 @@ from motor import control_m0 as position
 from motor import torque_m0 as torque
 from motor.live import effective_mode
 from motor.m0_display import ERROR_KEYS
-from motor.motor_core import pso_encoder_identity
+from motor.motor_core import mode_settings, mode_watchdog, pso_encoder_identity
 from motor.vel_m0 import overspeed, speed_limits, stall
 
 from .recorder import RecorderTrace, read_frames, read_host_recording, validate_recorder
+from .usb_recorder import HOST_CONTROL_RATES_HZ
 
 FIRMWARE_PERIOD = 1 / 8000  # ODrive v3, fw-v0.5.1 current-measurement period.
 
@@ -71,6 +72,26 @@ class VelocitySetup(NamedTuple):
     direction: int
 
 
+class PositionLimits(NamedTuple):
+    max_lead_turns: float
+    following_limit_turns: float
+    no_progress_s: float
+
+
+# Values used by archives captured before the diagnostics were configurable.
+LEGACY_DIAGNOSTICS = {
+    "overspeed_hold_s": 0.15,
+    "stall_hold_s": 0.5,
+    "stall_activation_rpm": 20.0,
+    "stall_activation_fraction": 0.9,
+    "stall_progress_fraction": 0.25,
+}
+
+
+def diagnostics(cfg):
+    return tuple((key, cfg["safety"][key]) for key in LEGACY_DIAGNOSTICS)
+
+
 class Setup(NamedTuple):
     rpm: float
     period: float
@@ -85,10 +106,14 @@ class Setup(NamedTuple):
     software_guard: tuple[float, float] | None = None
     encoder_bandwidth: float = 0.0
     velocity: VelocitySetup | None = None
+    position: PositionLimits | None = None
+    diagnostics: tuple = ()
 
     @property
     def mode(self):
-        return "velocity" if self.velocity is not None else effective_mode("auto", self.rpm)
+        if self.velocity is not None:
+            return "velocity"
+        return "position" if self.position is not None else "torque"
 
     @property
     def qualification_allowed(self):
@@ -112,24 +137,39 @@ def velocity_setup(cfg, rpm, meta):
     ramp = v["fast_vel_ramp_rate"] if abs(rpm) > v["fast_ramp_above_rpm"] else v["vel_ramp_rate"]
     _, cpr = pso_encoder_identity(cfg)
     return Setup(rpm, v["sample_seconds"], ramp, cap, ceiling / 60, ceiling * v["vel_limit_tolerance"] / 60,
-                 cpr, 0.0, math.inf, None, (soft, hard), h["bandwidth"], VelocitySetup(inertia, kt, direction))
+                 cpr, 0.0, math.inf, None, (soft, hard), h["bandwidth"], VelocitySetup(inertia, kt, direction),
+                 diagnostics=diagnostics(cfg))
+
+
+def position_pso_settings(cfg):
+    settings = mode_settings(cfg, "position")
+    if settings["vel_integrator_gain"] != 0:
+        raise ValueError("Position PSO requires axes.m0.position.vel_integrator_gain = 0. "
+                         "The offline model supports two gains.")
+    return settings
 
 
 def setup_for(cfg, rpm, period, cap):
-    settings = torque.validate_trial(rpm, cfg)
+    boundary = mode_settings(cfg, "control")["position_below_rpm"]
+    mode = effective_mode("auto", rpm, boundary)
+    if mode == "position":
+        settings = position.validate_trial(rpm, cfg)
+        position_pso_settings(cfg)
+    else:
+        settings = torque.validate_trial(rpm, cfg)
     v = {**cfg["velocity"], "vel_limit_tolerance": settings["overspeed_ratio"]}
     ceiling, tracking, _ = speed_limits(v, abs(rpm), v["max_command_rpm"], sensorless=False)
-    ramp = v["vel_ramp_rate"]
-    if effective_mode("auto", rpm) == "position":
-        trip = ceiling * settings["overspeed_ratio"]
-    else:
-        ceiling, trip = torque.firmware_limits(rpm, v, tracking, cap, settings["firmware_limiter_gain"])
-        if abs(rpm) > v["fast_ramp_above_rpm"]:
-            ramp = v["fast_vel_ramp_rate"]
     _, cpr = pso_encoder_identity(cfg)
-    return Setup(rpm, period, ramp, cap, ceiling / 60, trip / 60, cpr,
+    kwargs = {"encoder_bandwidth": cfg["hardware"]["bandwidth"], "diagnostics": diagnostics(cfg)}
+    if mode == "position":
+        trip = ceiling * settings["overspeed_ratio"]
+        limits = PositionLimits(*(settings[key] for key in PositionLimits._fields))
+        return Setup(rpm, period, settings["vel_ramp_rate"], cap, ceiling / 60, trip / 60, cpr,
+                     0.0, math.inf, None, position=limits, **kwargs)
+    ceiling, trip = torque.firmware_limits(rpm, v, tracking, cap, settings["firmware_limiter_gain"])
+    return Setup(rpm, period, torque.ramp_rate(settings, rpm), cap, ceiling / 60, trip / 60, cpr,
                  settings["firmware_limiter_gain"], settings["slew_rate_nm_per_s"],
-                 cfg["controller"].get("torque_ramp_rate"), encoder_bandwidth=cfg["hardware"]["bandwidth"])
+                 settings["torque_ramp_rate"], **kwargs)
 
 
 class Faults(NamedTuple):
@@ -210,7 +250,9 @@ class Trial:
 
 
 def compatible_config(logged, current):
-    return all(logged.get(k) == current[k] for k in ("odrive_serial_number", "board", "hardware", "safety"))
+    old_safety = {**LEGACY_DIAGNOSTICS, **logged.get("safety", {})}
+    return old_safety == current["safety"] and all(
+        logged.get(k) == current[k] for k in ("odrive_serial_number", "board", "hardware"))
 
 
 def read_faults(samples, stop):
@@ -338,7 +380,8 @@ def read_trial(path, mode, cfg):
     stop = rows[-1] if rows[-1]["event"] == "stop" else {}
     rpm = float(start["target_rpm"])
     if (not math.isfinite(rpm) or start["axis"] != "0" or start["control_mode"].lower() != mode
-            or (mode != "velocity" and effective_mode("auto", rpm) != mode)):
+            or (mode != "velocity" and effective_mode(
+                "auto", rpm, mode_settings(cfg, "control")["position_below_rpm"]) != mode)):
         raise ValueError("different axis or mode")
     header = json.loads(start["config_json"])
     old, meta = header["config"], header["trial"]
@@ -353,10 +396,13 @@ def read_trial(path, mode, cfg):
             raise ValueError("missing or mismatched encoder mode/CPR; record a fresh reference")
     if mode == "velocity":
         setup = velocity_setup(cfg, rpm, meta)
-        if any(old["velocity"].get(key) != cfg["velocity"][key]
-               for key in cfg["velocity"] if key not in ("vel_gain", "vel_integrator_gain", "position_vel_gain")):
+        old_velocity = {"software_hard_limit_factor": 1.25, **old["velocity"]}
+        if any(old_velocity.get(key) != cfg["velocity"][key]
+               for key in cfg["velocity"] if key not in ("vel_gain", "vel_integrator_gain")):
             raise ValueError("different velocity trial settings")
-        if old.get("controller") != cfg["controller"] or old.get("anticogging") != cfg["anticogging"]:
+        old_controller = {key: value for key, value in old.get("controller", {}).items()
+                          if key not in ("pos_gain", "torque_ramp_rate")}
+        if old_controller != cfg["controller"] or old.get("anticogging") != cfg["anticogging"]:
             raise ValueError("different velocity firmware settings")
         common = {"vel_ramp_rate": setup.ramp, "controller_limit_rpm": setup.ceiling * 60,
                   "software_limit_rpm": setup.software_guard[0], "hard_estimator_limit_rpm": setup.software_guard[1]}
@@ -366,25 +412,34 @@ def read_trial(path, mode, cfg):
     else:
         period = meta["control_period_s"]
         cap = meta.get("firmware_torque_limit_nm", meta.get("torque_limit_nm"))
-        if not (math.isclose(period, 1 / 40) or math.isclose(period, 1 / 30)) or not 0 < cap < math.inf:
+        rates = cfg["runtime"]["control_primary_hz"], cfg["runtime"]["control_fallback_hz"]
+        if mode == "position" and any(row["event"] == "host_recorder" for row in rows):
+            rates = HOST_CONTROL_RATES_HZ
+        if not any(math.isclose(period, 1 / rate) for rate in rates) or not 0 < cap < math.inf:
             raise ValueError("invalid control period or torque cap")
+        settings = mode_settings(cfg, mode)
         setup = setup_for(cfg, rpm, period, cap)
         common = {"ramp_rpm_per_s": setup.ramp * 60, "firmware_limit_rpm": setup.ceiling * 60,
                   "firmware_overspeed_rpm": setup.trip * 60}
         if mode == "position":
-            common.update(vel_integrator_gain=0, max_lead_turns=position.LEAD_TURNS,
-                          following_limit_turns=position.FOLLOWING_LIMIT_TURNS, no_progress_s=position.NO_PROGRESS_S)
+            common.update(vel_integrator_gain=0, **setup.position._asdict())
             names = ("position_gain", "vel_gain")
-            max_cap = min(position.TORQUE_LIMIT_NM, cfg["torque"]["torque_limit_nm"])
         else:
             common.update(firmware_limiter_gain=setup.limiter, slew_rate_nm_per_s=setup.slew)
             names = ("kp", "ki")
-            max_cap = cfg["torque"]["torque_limit_nm"]
+        max_cap = settings["torque_limit_nm"]
+        recorded_request = old.get(mode, {}).get("torque_limit_nm")
+        if mode == "position" and recorded_request is None:
+            recorded_request = min(0.08, old["torque"]["torque_limit_nm"])
+        requested = meta.get("requested_torque_limit_nm", recorded_request)
+        watchdog = min(old["safety"]["watchdog_timeout"], old.get(mode, {}).get("watchdog_timeout_s", 0.15))
+        expected_watchdog = mode_watchdog(cfg, mode, settings, period)
         input_mode = "TORQUE_RAMP" if mode == "torque" and setup.torque_ramp is not None else "PASSTHROUGH"
-        if (cap > max_cap + 1e-6 or meta["input_mode"] != input_mode
+        if (requested != max_cap or cap > max_cap + 1e-6 or meta["input_mode"] != input_mode
+                or not math.isclose(meta.get("watchdog_timeout_s", watchdog), expected_watchdog)
                 or (mode == "torque" and meta.get("torque_ramp_rate_nm_per_s") != setup.torque_ramp)
                 or any(not math.isclose(meta[k], value, abs_tol=1e-6) for k, value in common.items())):
-            raise ValueError("different effective trial settings")
+            raise ValueError("different effective trial settings; record a fresh reference")
         if "software_limit_rpm" in meta or "hard_estimator_limit_rpm" in meta:
             soft, hard = float(meta["software_limit_rpm"]), float(meta["hard_estimator_limit_rpm"])
             if not 0 < soft <= hard < math.inf:
@@ -755,7 +810,8 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
              position_timing=None, telemetry=None, measured_torque=None, initial_velocity_rps=0.0,
              position_initial=None, position_writes=None, hold_measured_torque=False):
     """Run the closed loop, or replay only the plant using recorded torque samples."""
-    rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, guard, bandwidth, velocity_setup = setup
+    rpm, period, ramp, cap, ceiling, trip, cpr, limiter, slew, torque_ramp, guard, bandwidth, velocity_setup, limits, guards = setup
+    safety = dict(guards)
     target, direction = abs(rpm) / 60, math.copysign(1, rpm)
     position_mode = setup.mode == "position"
     p_gain, second_gain = gains
@@ -878,21 +934,21 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
             continue
         if guard is not None:
             try:
-                above_soft_since = overspeed(time, above_soft_since, estimate * 60, count_rpm, *guard)
+                above_soft_since = overspeed(time, above_soft_since, estimate * 60, count_rpm, *guard, safety["overspeed_hold_s"])
             except torque.DiagnosticStop:
                 return "overspeed", None
         if position_mode:
             error = reference - sensed_angle
-            if abs(error) > position.FOLLOWING_LIMIT_TURNS:
+            if abs(error) > limits.following_limit_turns:
                 return "following_error", None
-            remaining = max(0.0, position.LEAD_TURNS - direction * error)
+            remaining = max(0.0, limits.max_lead_turns - direction * error)
             advance = min(abs(setpoint) * host_dt, remaining)
             progress = direction * count
             if advance < remaining:
                 stalled = None
             elif stalled is None or progress > last_progress:
                 stalled, last_progress = time, progress
-            elif time - stalled >= position.NO_PROGRESS_S:
+            elif time - stalled >= limits.no_progress_s:
                 return "stall", None
             reference += direction * advance
             feedforward = direction * advance / host_dt
@@ -908,7 +964,7 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
             feedforward_pending.append((feedforward_at, feedforward))
         elif velocity_setup is not None:
             try:
-                stalled = stall(time, stalled, setpoint * 60, count_rpm, target * 60)
+                stalled = stall(time, stalled, setpoint * 60, count_rpm, target * 60, safety)
             except torque.DiagnosticStop:
                 return "stall", None
         else:
@@ -918,7 +974,7 @@ def simulate(setup, model, gains, start_angle, *, duration=None, timestamps=None
             available = torque.available_drive_torque(cap, ceiling * 60, limiter, direction * estimate * 60)
             driving = available > 0 and direction * torque_set >= 0.99 * available
             try:
-                stalled = stall(time, stalled, setpoint * 60, count_rpm if driving else None, target * 60)
+                stalled = stall(time, stalled, setpoint * 60, count_rpm if driving else None, target * 60, safety)
             except torque.DiagnosticStop:
                 return "stall", None
             requested, integral = torque.pi_step(error, dt, integral, p_gain, second_gain, cap, hold_integral=hold,

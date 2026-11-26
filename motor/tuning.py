@@ -10,26 +10,21 @@ from tempfile import NamedTemporaryFile
 
 from . import motor_core as core
 from . import advanced_tuning
-from .control_m0 import DEFAULT_POSITION_GAIN, DEFAULT_POSITION_VEL_GAIN
-from .torque_m0 import validate_trial
 
 
-RAMPS = (
-    ("velocity.vel_ramp_rate", "Normal ramp [turn/s²] · shared"),
-    ("velocity.fast_vel_ramp_rate", "Fast ramp [turn/s²] · shared"),
-)
 FIELDS = {
-    "velocity": (("velocity.vel_gain", "Velocity P"),
-                 ("velocity.vel_integrator_gain", "Velocity I"), *RAMPS),
-    "position": (("controller.pos_gain", "Position P [s⁻¹]"),
-                 ("velocity.position_vel_gain", "Position-mode velocity P"), RAMPS[0]),
+    "velocity": (("velocity.vel_gain", "Velocity P"), ("velocity.vel_integrator_gain", "Velocity I"),
+                 ("velocity.vel_ramp_rate", "Normal ramp [turn/s²]"),
+                 ("velocity.fast_vel_ramp_rate", "Fast ramp [turn/s²]")),
+    "position": (("position.pos_gain", "Position P [s⁻¹]"), ("position.vel_gain", "Position-mode velocity P"),
+                 ("position.vel_integrator_gain", "Position-mode velocity I"),
+                 ("position.vel_ramp_rate", "Position ramp [turn/s²]"),
+                 ("position.torque_limit_nm", "Position torque limit [N·m]")),
     "torque": (("torque.kp", "Torque speed P"), ("torque.ki", "Torque speed I"),
-               ("torque.slew_rate_nm_per_s", "Torque slew [N·m/s]"), *RAMPS),
-}
-DEFAULTS = {
-    "controller.pos_gain": DEFAULT_POSITION_GAIN,
-    "velocity.position_vel_gain": DEFAULT_POSITION_VEL_GAIN,
-    "torque.slew_rate_nm_per_s": 1.0,
+               ("torque.torque_limit_nm", "Torque-mode torque limit [N·m]"),
+               ("torque.slew_rate_nm_per_s", "Torque slew [N·m/s]"),
+               ("torque.vel_ramp_rate", "Normal ramp [turn/s²]"),
+               ("torque.fast_vel_ramp_rate", "Fast ramp [turn/s²]")),
 }
 
 
@@ -43,7 +38,9 @@ def _validate(raw, axis, mode):
         raise ValueError("This tuning mode is unavailable for the selected axis.")
     cfg = core.validate_config(deepcopy(raw), axis)
     if mode != "velocity":
-        validate_trial(cfg["velocity"]["min_command_rpm"], cfg)
+        core.mode_settings(cfg, mode)
+    if mode == "position":
+        core.mode_settings(cfg, "control")
     return cfg
 
 
@@ -57,8 +54,7 @@ def _snapshot(raw, revision, axis, mode):
     fields = []
     for key, label in FIELDS[mode]:
         group, name = key.split(".")
-        value = cfg[group].get(name)
-        fields.append((key, label, DEFAULTS[key] if value is None else value))
+        fields.append((key, label, cfg[group][name]))
     return {"mode": mode, "axis": axis, "revision": revision, "fields": fields}
 
 def editor_snapshot(axis, mode):
